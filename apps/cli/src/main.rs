@@ -14,10 +14,12 @@ fn usage() {
     eprintln!("  stocknote note <csv> [--db PATH]     write review report as note");
     eprintln!("  stocknote conditions [--db PATH]     evaluate buy/sell conditions");
     eprintln!("  stocknote export-notes [--db PATH]   dump notes as JSON");
+    eprintln!("WEB:");
+    eprintln!("  stocknote serve [--db PATH] [--port N]  local web UI on 127.0.0.1");
     eprintln!("SIGNAL (data from tel9980/signal-data):");
     eprintln!("  stocknote signal-fetch [--dir PATH] [--base URL]  fetch px/tags/ledger/... JSON");
     eprintln!(
-        "  stocknote signal-px [--dir PATH] [--db PATH] [--near N]  apply px.json to DB prices"
+        "  stocknote signal-px [--dir PATH] [--db PATH] [--near N] [--dry-run]  apply px.json to DB prices"
     );
     eprintln!("  stocknote signal-ledger [--dir PATH] [--db PATH]  write ledger.json as a note");
     eprintln!(
@@ -188,8 +190,9 @@ fn main() {
             }
         }
         "signal-px" => {
-            use stocknote_signal::{parse_px, Cache, Source};
-            let (dir, _base, near, _limit, _rest) = signal_opts(tail.iter().cloned());
+            use stocknote_signal::{parse_px, preview_px, Cache, Source};
+            let (dir, _base, near, _limit, rest) = signal_opts(tail.iter().cloned());
+            let dry_run = rest.iter().any(|a| a == "--dry-run");
             let cache = Cache::new(&dir, Source::Local(dir.clone()));
             let bytes = cache
                 .load("px.json")
@@ -197,11 +200,39 @@ fn main() {
             let px = parse_px(&bytes).expect("parse px.json");
             let db = Database::open(&path).expect("open db");
             db.ensure_schema().expect("ensure schema");
-            let (matched, changed) = stocknote_signal::apply_px(&db, &px, near).expect("apply px");
-            println!(
-                "OK: snapshot {} — matched {matched} stocks, {changed} condition changes",
-                px.at
-            );
+            if dry_run {
+                let diffs = preview_px(&db, &px, near).expect("preview px");
+                let changed: Vec<_> = diffs.iter().filter(|d| d.changed()).collect();
+                println!(
+                    "DRY-RUN: snapshot {} — matched {} stocks, {} would change",
+                    px.at,
+                    diffs.len(),
+                    changed.len()
+                );
+                for d in &changed {
+                    let price_mark = if d.price_changed() { "!" } else { " " };
+                    println!(
+                        "  {}{} {}  {} -> {}  cond {} -> {}",
+                        price_mark,
+                        d.code,
+                        d.name,
+                        d.old_price.as_deref().unwrap_or("-"),
+                        d.new_price,
+                        d.old_condition,
+                        d.new_condition
+                    );
+                }
+                if changed.is_empty() {
+                    println!("  (no changes)");
+                }
+            } else {
+                let (matched, changed) =
+                    stocknote_signal::apply_px(&db, &px, near).expect("apply px");
+                println!(
+                    "OK: snapshot {} — matched {matched} stocks, {changed} condition changes",
+                    px.at
+                );
+            }
         }
         "signal-ledger" => {
             use stocknote_signal::{parse_ledger, write_ledger_note, Cache, Source};
@@ -231,6 +262,22 @@ fn main() {
             }
             if pretty.lines().count() > limit {
                 println!("... (truncated, use --limit N)");
+            }
+        }
+        "serve" => {
+            let mut port = 8765u16;
+            let mut it = rest.iter();
+            while let Some(a) = it.next() {
+                if a == "--port" {
+                    if let Some(p) = it.next() {
+                        port = p.parse().unwrap_or(8765);
+                    }
+                }
+            }
+            let app = stocknote_web::WebApp::new(path.clone());
+            if let Err(e) = app.serve(port) {
+                eprintln!("server error: {e}");
+                std::process::exit(1);
             }
         }
         _ => {

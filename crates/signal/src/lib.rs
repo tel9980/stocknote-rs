@@ -264,6 +264,58 @@ fn price_string(p: f64) -> String {
     }
 }
 
+/// One row of a dry-run price update: what would change for a single stock.
+#[derive(Clone, Debug)]
+pub struct PxDiff {
+    pub code: String,
+    pub name: String,
+    pub old_price: Option<String>,
+    pub new_price: String,
+    pub old_condition: i64,
+    pub new_condition: i64,
+}
+
+impl PxDiff {
+    pub fn price_changed(&self) -> bool {
+        self.old_price.as_deref() != Some(self.new_price.as_str())
+    }
+    pub fn condition_changed(&self) -> bool {
+        self.old_condition != self.new_condition
+    }
+    pub fn changed(&self) -> bool {
+        self.price_changed() || self.condition_changed()
+    }
+}
+
+/// Compute the price-update diff without writing anything to the DB.
+/// Mirrors `apply_px` exactly (same matching, same condition recomputation) so
+/// the preview is a faithful description of what `signal-px` would do.
+pub fn preview_px(db: &Database, px: &PxFile, near_points: f64) -> Result<Vec<PxDiff>> {
+    use stocknote_db::{calc_point, condition_one};
+    let stocks = db.list_stocks(false)?;
+    let mut out = Vec::new();
+    for s in stocks {
+        if let Some(q) = px.lookup(&s.code) {
+            let new_price = price_string(q.price);
+            let cur = Some(new_price.as_str());
+            let price_condition = condition_one(
+                calc_point(s.p_price_buy.as_deref(), cur),
+                calc_point(s.p_price_sale.as_deref(), cur),
+                near_points,
+            );
+            out.push(PxDiff {
+                code: s.code.clone(),
+                name: s.name.clone(),
+                old_price: s.current_price.clone(),
+                new_price,
+                old_condition: s.c_price_condition,
+                new_condition: price_condition,
+            });
+        }
+    }
+    Ok(out)
+}
+
 /// Update `stock_items.current_price` for every code present in both the DB
 /// and the Signal px snapshot, recomputing the three condition bitmasks.
 /// Returns (matched, changed).
@@ -413,6 +465,49 @@ mod tests {
         let id = write_ledger_note(&db, &l).unwrap();
         assert!(id > 0);
         assert_eq!(db.list_notes(false).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn preview_px_matches_apply_and_does_not_write() {
+        let db = Database::open_in_memory().unwrap();
+        db.ensure_schema().unwrap();
+        let mut s = stocknote_model::StockItem::default();
+        s.id = 1;
+        s.code = "600248".to_string();
+        s.name = "陕建股份".to_string();
+        s.market_type = "A".to_string();
+        s.created_at = "1700000000000".to_string();
+        s.update_at = s.created_at.clone();
+        s.c_meet_update_at = s.created_at.clone();
+        s.c_near_update_at = s.created_at.clone();
+        s.p_price_buy = Some("2.30".to_string());
+        db.upsert_stock(&s).unwrap();
+
+        let px = parse_px(PX.as_bytes()).unwrap();
+        let diff = preview_px(&db, &px, 0.03).unwrap();
+        assert_eq!(diff.len(), 1);
+        assert_eq!(diff[0].code, "600248");
+        assert_eq!(diff[0].new_price, "2.23");
+        assert!(diff[0].price_changed());
+        assert!(diff[0].condition_changed());
+
+        // Preview must be read-only: DB still holds the original price.
+        assert_eq!(
+            db.get_stock(1).unwrap().unwrap().current_price.as_deref(),
+            None
+        );
+
+        // Applying once must produce exactly the previewed end state.
+        let (matched, changed) = apply_px(&db, &px, 0.03).unwrap();
+        assert_eq!(matched, 1);
+        assert_eq!(changed, 1);
+        let got = db.get_stock(1).unwrap().unwrap();
+        assert_eq!(got.current_price.as_deref(), Some("2.23"));
+        assert_eq!(got.c_price_condition, diff[0].new_condition);
+
+        // A second preview after apply shows no changes.
+        let diff2 = preview_px(&db, &px, 0.03).unwrap();
+        assert!(diff2.iter().all(|d| !d.changed()));
     }
 
     #[test]

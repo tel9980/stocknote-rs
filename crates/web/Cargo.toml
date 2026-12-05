@@ -1,0 +1,11 @@
+[package]
+name = "stocknote-web"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+stocknote-db = { path = "../db" }
+stocknote-review = { path = "../review" }
+stocknote-import = { path = "../import" }
+chrono = "0.4"
+serde_json = "1"

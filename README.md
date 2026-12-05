@@ -4,7 +4,8 @@
 
 ## 状态
 
-- 工作区：`model / db / quote / review / condition / import / signal` 七个 crate + `stocknote` CLI。
+- 工作区：`model / db / quote / review / condition / import / signal / web` 八个 crate + `stocknote` CLI。
+- Web shell：`stocknote serve` 起一个本地（127.0.0.1）HTTP 服务，零新依赖（std::net 手写 HTTP/1.1），提供股票列表/笔记/复盘引擎 API 与一个自包含页面。
 - 复盘引擎通过 **13 组 golden 行为逐字节门禁**（来自 astock-review-kit）。
 - SQLite 层兼容 `stocknotes_*.db`（v14 schema，TEXT 字段原样保留；DateTime 兼容 INTEGER ms 与 DATETIME 文本）。
 - 行情层是 `qs_api.dart` 的纯 Rust 端口（GBK 解码、代码前缀、A/HK/US 字段映射）。
@@ -32,6 +33,9 @@ stocknote signal-fetch --dir /tmp/sig-cache
 # 把 px.json 里的现价批量写回 DB（仅更新 current_price，保留市值/PE/ PB，重算三条件）
 stocknote signal-px --dir /tmp/sig-cache --db /tmp/demo.db --near 0.03
 
+# 先看差异、不写库（列出每只票 old->new 现价与条件位变化）
+stocknote signal-px --dir /tmp/sig-cache --db /tmp/demo.db --dry-run
+
 # 把 ledger.json 的研判台账写成一条 Quill 笔记
 stocknote signal-ledger --dir /tmp/sig-cache --db /tmp/demo.db
 
@@ -39,9 +43,20 @@ stocknote signal-ledger --dir /tmp/sig-cache --db /tmp/demo.db
 stocknote signal-show ledger.json --dir /tmp/sig-cache --limit 30
 ```
 
+## 本地 Web 界面
+
+```bash
+# 在 127.0.0.1:8765 起本地 Web shell（只监听本机，无鉴权即是本机可信）
+stocknote serve --db /tmp/demo.db --port 8765
+# 浏览器打开 http://127.0.0.1:8765
+```
+
+页面包含：持仓/自选列表（现价、买点、条件位）、粘贴 CSV 直接跑复盘引擎、最近笔记列表。API：`GET /api/stocks`、`GET /api/notes`、`POST /api/review`（body 为 CSV）、`GET /api/health`。
+
 ## 路线
 
 - [x] 无头核心：db / quote / review / condition / import / CLI
 - [x] Signal 数据源接入（signal-fetch / signal-px / signal-ledger / signal-show）
-- [ ] Tauri 2 GUI shell（复用现有 WebView HTML 页）
+- [x] 本地 Web shell（stocknote serve，std::net 零新依赖）
+- [ ] Tauri 2 桌面壳（可选；当前 Web shell 已覆盖主要浏览场景）
 - [ ] 行情 HTTP 拉取（当前 CLI 只生成 URL 与解析给定文件）

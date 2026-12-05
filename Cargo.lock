@@ -400,6 +400,7 @@ dependencies = [
  "stocknote-quote",
  "stocknote-review",
  "stocknote-signal",
+ "stocknote-web",
 ]
 
 [[package]]
@@ -461,6 +462,17 @@ dependencies = [
  "stocknote-db",
  "stocknote-model",
  "thiserror",
+]
+
+[[package]]
+name = "stocknote-web"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde_json",
+ "stocknote-db",
+ "stocknote-import",
+ "stocknote-review",
 ]
 
 [[package]]
