@@ -131,6 +131,33 @@ pub fn parse_quotes_gbk(bytes: &[u8]) -> Vec<Quote> {
     parse_quotes(&decode_gbk(bytes))
 }
 
+/// Fetch live quotes from qt.gtimg.cn. Uses the `curl` subprocess as the HTTP
+/// transport (like the signal crate) so the workspace stays dependency-free;
+/// the bytes are captured raw and decoded from GBK before parsing.
+pub fn fetch_quotes(codes: &[String]) -> Result<Vec<Quote>, String> {
+    if codes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let url = build_stock_url(codes);
+    let output = std::process::Command::new("curl")
+        .args(["-fsSL", "--max-time", "20"])
+        .arg(&url)
+        .output()
+        .map_err(|e| format!("failed to run curl: {e}"))?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(format!(
+            "curl failed: {}",
+            if err.is_empty() {
+                "unknown error"
+            } else {
+                &err
+            }
+        ));
+    }
+    Ok(parse_quotes_gbk(&output.stdout))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

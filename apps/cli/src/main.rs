@@ -115,9 +115,21 @@ fn main() {
         }
         "quote" => {
             let codes: Vec<String> = rest.clone();
-            let url = stocknote_quote::build_stock_url(&codes);
-            println!("URL: {}", url);
-            println!("(network fetch is intentionally external — feed bytes to `parse`)");
+            if codes.is_empty() {
+                eprintln!("quote needs at least one code");
+                std::process::exit(2);
+            }
+            match stocknote_quote::fetch_quotes(&codes) {
+                Ok(quotes) => {
+                    for q in quotes {
+                        println!("{}", serde_json::to_string(&q).unwrap());
+                    }
+                }
+                Err(e) => {
+                    eprintln!("quote fetch failed: {e}");
+                    std::process::exit(1);
+                }
+            }
         }
         "parse" => {
             let file = rest.first().expect("parse needs a file");

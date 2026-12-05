@@ -8,7 +8,7 @@
 - Web shell：`stocknote serve` 起一个本地（127.0.0.1）HTTP 服务，零新依赖（std::net 手写 HTTP/1.1），提供股票列表/笔记/复盘引擎 API 与一个自包含页面。
 - 复盘引擎通过 **13 组 golden 行为逐字节门禁**（来自 astock-review-kit）。
 - SQLite 层兼容 `stocknotes_*.db`（v14 schema，TEXT 字段原样保留；DateTime 兼容 INTEGER ms 与 DATETIME 文本）。
-- 行情层是 `qs_api.dart` 的纯 Rust 端口（GBK 解码、代码前缀、A/HK/US 字段映射）。
+- 行情层是 `qs_api.dart` 的纯 Rust 端口（GBK 解码、代码前缀、A/HK/US 字段映射），`stocknote quote 600000 00700` 通过 curl 拉实时数据。
 - 条件判定 = Dart `ConditionStatus` bitmask 与 `_setVarCondition` 的精确端口。
 - Signal 数据源：从你自己的 `tel9980/signal-data` 拉静态 JSON（现价、标签、台账、指数），可把现价批量写回 DB 并把台账生成 Quill 笔记。
 
@@ -19,6 +19,7 @@ cargo test --workspace
 cargo build --release -p stocknote-cli
 ./target/release/stocknote init --db /tmp/demo.db
 ./target/release/stocknote list --db /tmp/demo.db
+./target/release/stocknote quote 600000 00700   # 实时行情（curl 子进程）
 ./target/release/stocknote review tests/sample.csv
 ```
 
@@ -59,4 +60,4 @@ stocknote serve --db /tmp/demo.db --port 8765
 - [x] Signal 数据源接入（signal-fetch / signal-px / signal-ledger / signal-show）
 - [x] 本地 Web shell（stocknote serve，std::net 零新依赖）
 - [ ] Tauri 2 桌面壳（可选；当前 Web shell 已覆盖主要浏览场景）
-- [ ] 行情 HTTP 拉取（当前 CLI 只生成 URL 与解析给定文件）
+- [x] 行情 HTTP 拉取（CLI `quote` 子命令，curl 子进程 + GBK 解码）
