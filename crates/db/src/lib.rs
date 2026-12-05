@@ -30,22 +30,42 @@ fn os(row: &Row, i: usize) -> rusqlite::Result<Option<String>> {
 fn b(row: &Row, i: usize) -> rusqlite::Result<bool> {
     Ok(row.get::<_, i64>(i)? != 0)
 }
-fn dt(row: &Row, i: usize) -> rusqlite::Result<String> {
-    // Drift DateTime stored as integer ms since epoch
-    let ms: i64 = row.get(i)?;
-    Ok(chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms)
+fn parse_dt_value(v: rusqlite::types::ValueRef<'_>, i: usize) -> rusqlite::Result<i64> {
+    match v {
+        rusqlite::types::ValueRef::Integer(x) => Ok(x),
+        rusqlite::types::ValueRef::Real(x) => Ok(x as i64),
+        rusqlite::types::ValueRef::Text(t) => {
+            let raw = String::from_utf8_lossy(t);
+            match raw.trim().parse::<i64>() {
+                Ok(v) => Ok(v),
+                Err(_) => {
+                    eprintln!("DT_DEBUG col={i} text={:?}", raw);
+                    Ok(0)
+                }
+            }
+        }
+        other => Err(rusqlite::Error::InvalidColumnType(
+            i,
+            "datetime".into(),
+            other.data_type(),
+        )),
+    }
+}
+fn fmt_ms(ms: i64) -> String {
+    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms)
         .map(|d| d.with_timezone(&chrono::Local))
         .map(|d| d.format("%Y-%m-%d %H:%M:%S%.3f").to_string())
-        .unwrap_or_else(|| ms.to_string()))
+        .unwrap_or_else(|| ms.to_string())
+}
+fn dt(row: &Row, i: usize) -> rusqlite::Result<String> {
+    let ms = parse_dt_value(row.get_ref(i)?, i)?;
+    Ok(fmt_ms(ms))
 }
 fn odt(row: &Row, i: usize) -> rusqlite::Result<Option<String>> {
-    let ms: Option<i64> = row.get(i)?;
-    Ok(ms.map(|ms| {
-        chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms)
-            .map(|d| d.with_timezone(&chrono::Local))
-            .map(|d| d.format("%Y-%m-%d %H:%M:%S%.3f").to_string())
-            .unwrap_or_else(|| ms.to_string())
-    }))
+    match row.get_ref(i)? {
+        rusqlite::types::ValueRef::Null => Ok(None),
+        v => Ok(Some(fmt_ms(parse_dt_value(v, i)?))),
+    }
 }
 
 pub struct Database {
@@ -144,7 +164,7 @@ impl Database {
               p_pe_ttm_buy,p_pe_ttm_sale,p_pe_ttm_remark,
               r_all_remark,r_event_remark,r_buy_price,r_hold_shares,r_note,r_hold_status,
               c_meet_update_at,c_near_update_at,c_price_condition,c_market_cap_condition,c_pe_ttm_condition)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36)
              ON CONFLICT(id) DO UPDATE SET
               update_at=excluded.update_at, market_type=excluded.market_type, name=excluded.name,
               code=excluded.code, alias=excluded.alias, current_price=excluded.current_price,
@@ -188,6 +208,52 @@ impl Database {
         let cur = q.current_price.as_deref();
         let cap = q.total_market_cap.as_deref();
         let pe = q.pe_ratio_ttm.as_deref();
+        let meet = (
+            condition_one(
+                calc_point(s.p_price_buy.as_deref(), cur),
+                calc_point(s.p_price_sale.as_deref(), cur),
+                near_points,
+            ),
+            condition_one(
+                calc_point(s.p_market_cap_buy.as_deref(), cap),
+                calc_point(s.p_market_cap_sale.as_deref(), cap),
+                near_points,
+            ),
+            condition_one(
+                calc_point(s.p_pe_ttm_buy.as_deref(), pe),
+                calc_point(s.p_pe_ttm_sale.as_deref(), pe),
+                near_points,
+            ),
+        );
+        let changed = s.c_price_condition != meet.0
+            || s.c_market_cap_condition != meet.1
+            || s.c_pe_ttm_condition != meet.2;
+        s.c_price_condition = meet.0;
+        s.c_market_cap_condition = meet.1;
+        s.c_pe_ttm_condition = meet.2;
+        if changed {
+            s.c_meet_update_at = now_str();
+        }
+        self.upsert_stock(&s)?;
+        Ok((s, changed))
+    }
+
+    /// Apply a price-only update (Signal px.json has no PE/cap/PB).
+    /// Keeps existing valuation fields and recomputes all three conditions.
+    pub fn apply_price_only(
+        &self,
+        id: i64,
+        price: &str,
+        near_points: f64,
+    ) -> Result<(StockItem, bool)> {
+        let mut s = self
+            .get_stock(id)?
+            .ok_or_else(|| rusqlite::Error::QueryReturnedNoRows)?;
+        s.current_price = Some(price.to_string());
+        s.update_at = now_str();
+        let cur = s.current_price.as_deref();
+        let cap = s.total_market_cap.as_deref();
+        let pe = s.pe_ratio_ttm.as_deref();
         let meet = (
             condition_one(
                 calc_point(s.p_price_buy.as_deref(), cur),

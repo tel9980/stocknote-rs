@@ -15,5 +15,6 @@ stocknote-quote = { path = "../../crates/quote" }
 stocknote-review = { path = "../../crates/review" }
 stocknote-condition = { path = "../../crates/condition" }
 stocknote-import = { path = "../../crates/import" }
+stocknote-signal = { path = "../../crates/signal" }
 serde_json = "1"
 chrono = "0.4"

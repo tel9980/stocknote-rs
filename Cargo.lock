@@ -399,6 +399,7 @@ dependencies = [
  "stocknote-model",
  "stocknote-quote",
  "stocknote-review",
+ "stocknote-signal",
 ]
 
 [[package]]
@@ -450,6 +451,17 @@ dependencies = [
 [[package]]
 name = "stocknote-review"
 version = "0.1.0"
+
+[[package]]
+name = "stocknote-signal"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "stocknote-db",
+ "stocknote-model",
+ "thiserror",
+]
 
 [[package]]
 name = "syn"

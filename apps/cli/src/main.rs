@@ -14,6 +14,15 @@ fn usage() {
     eprintln!("  stocknote note <csv> [--db PATH]     write review report as note");
     eprintln!("  stocknote conditions [--db PATH]     evaluate buy/sell conditions");
     eprintln!("  stocknote export-notes [--db PATH]   dump notes as JSON");
+    eprintln!("SIGNAL (data from tel9980/signal-data):");
+    eprintln!("  stocknote signal-fetch [--dir PATH] [--base URL]  fetch px/tags/ledger/... JSON");
+    eprintln!(
+        "  stocknote signal-px [--dir PATH] [--db PATH] [--near N]  apply px.json to DB prices"
+    );
+    eprintln!("  stocknote signal-ledger [--dir PATH] [--db PATH]  write ledger.json as a note");
+    eprintln!(
+        "  stocknote signal-show <file> [--dir PATH] [--limit N]  pretty-print a cached JSON"
+    );
 }
 
 fn db_path(mut args: impl Iterator<Item = String>) -> (PathBuf, Vec<String>) {
@@ -31,6 +40,42 @@ fn db_path(mut args: impl Iterator<Item = String>) -> (PathBuf, Vec<String>) {
     (path, rest)
 }
 
+/// Pull `--dir`, `--base`, `--near`, `--limit` out of a raw arg list.
+fn signal_opts(
+    args: impl Iterator<Item = String>,
+) -> (PathBuf, Option<String>, f64, usize, Vec<String>) {
+    let mut dir = PathBuf::from("signal-cache");
+    let mut base = None;
+    let mut near = 0.03f64;
+    let mut limit = 20usize;
+    let mut rest = Vec::new();
+    let mut it = args.peekable();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--dir" => {
+                if let Some(v) = it.next() {
+                    dir = PathBuf::from(v);
+                }
+            }
+            "--base" => {
+                base = it.next();
+            }
+            "--near" => {
+                if let Some(v) = it.next() {
+                    near = v.parse().unwrap_or(0.03);
+                }
+            }
+            "--limit" => {
+                if let Some(v) = it.next() {
+                    limit = v.parse().unwrap_or(20);
+                }
+            }
+            _ => rest.push(a),
+        }
+    }
+    (dir, base, near, limit, rest)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args[0] == "help" || args[0] == "-h" {
@@ -38,7 +83,8 @@ fn main() {
         return;
     }
     let cmd = args[0].clone();
-    let (path, rest) = db_path(args.into_iter().skip(1));
+    let tail: Vec<String> = args.into_iter().skip(1).collect();
+    let (path, rest) = db_path(tail.iter().cloned());
 
     match cmd.as_str() {
         "init" => {
@@ -110,6 +156,82 @@ fn main() {
             let db = Database::open(&path).expect("open db");
             let notes = db.list_notes(false).expect("list notes");
             println!("{}", serde_json::to_string_pretty(&notes).unwrap());
+        }
+        "signal-fetch" => {
+            use stocknote_signal::{Cache, Source, DEFAULT_BASE_URL};
+            let (dir, base, _near, _limit, rest) = signal_opts(tail.iter().cloned());
+            let names: Vec<String> = if rest.is_empty() {
+                vec![
+                    "px.json".into(),
+                    "quant-tags.json".into(),
+                    "ledger.json".into(),
+                    "indices.json".into(),
+                    "stats.json".into(),
+                    "names.json".into(),
+                ]
+            } else {
+                rest
+            };
+            let source = match base {
+                Some(b) => Source::Http(b),
+                None => Source::Http(DEFAULT_BASE_URL.to_string()),
+            };
+            let cache = Cache::new(dir.clone(), source);
+            for n in &names {
+                match cache.fetch(n) {
+                    Ok(p) => println!("OK: {} -> {}", n, p.display()),
+                    Err(e) => {
+                        eprintln!("ERR: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+        }
+        "signal-px" => {
+            use stocknote_signal::{parse_px, Cache, Source};
+            let (dir, _base, near, _limit, _rest) = signal_opts(tail.iter().cloned());
+            let cache = Cache::new(&dir, Source::Local(dir.clone()));
+            let bytes = cache
+                .load("px.json")
+                .expect("px.json missing — run signal-fetch first");
+            let px = parse_px(&bytes).expect("parse px.json");
+            let db = Database::open(&path).expect("open db");
+            db.ensure_schema().expect("ensure schema");
+            let (matched, changed) = stocknote_signal::apply_px(&db, &px, near).expect("apply px");
+            println!(
+                "OK: snapshot {} — matched {matched} stocks, {changed} condition changes",
+                px.at
+            );
+        }
+        "signal-ledger" => {
+            use stocknote_signal::{parse_ledger, write_ledger_note, Cache, Source};
+            let (dir, _base, _near, _limit, _rest) = signal_opts(tail.iter().cloned());
+            let cache = Cache::new(&dir, Source::Local(dir.clone()));
+            let bytes = cache
+                .load("ledger.json")
+                .expect("ledger.json missing — run signal-fetch first");
+            let ledger = parse_ledger(&bytes).expect("parse ledger.json");
+            let db = Database::open(&path).expect("open db");
+            db.ensure_schema().expect("ensure schema");
+            let id = write_ledger_note(&db, &ledger).expect("write ledger note");
+            println!(
+                "OK: ledger note #{id} written ({} entries, snapshot {})",
+                ledger.entries.len(),
+                ledger.updated
+            );
+        }
+        "signal-show" => {
+            let (dir, _base, _near, limit, rest) = signal_opts(tail.iter().cloned());
+            let name = rest.first().expect("signal-show needs a file name");
+            let bytes = std::fs::read(dir.join(name)).expect("read cached file");
+            let v: serde_json::Value = serde_json::from_slice(&bytes).expect("parse JSON");
+            let pretty = serde_json::to_string_pretty(&v).unwrap();
+            for line in pretty.lines().take(limit) {
+                println!("{line}");
+            }
+            if pretty.lines().count() > limit {
+                println!("... (truncated, use --limit N)");
+            }
         }
         _ => {
             usage();
