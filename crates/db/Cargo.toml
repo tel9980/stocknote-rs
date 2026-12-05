@@ -1,0 +1,11 @@
+[package]
+name = "stocknote-db"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+stocknote-model = { path = "../model" }
+rusqlite = { version = "0.41", features = ["bundled"] }
+chrono = "0.4"
+thiserror = "2"

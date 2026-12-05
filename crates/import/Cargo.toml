@@ -1,0 +1,11 @@
+[package]
+name = "stocknote-import"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+stocknote-model = { path = "../model" }
+stocknote-db = { path = "../db" }
+stocknote-review = { path = "../review" }
+serde_json = "1"

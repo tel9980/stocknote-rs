@@ -1,0 +1,19 @@
+[package]
+name = "stocknote-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "stocknote"
+path = "src/main.rs"
+
+[dependencies]
+stocknote-model = { path = "../../crates/model" }
+stocknote-db = { path = "../../crates/db" }
+stocknote-quote = { path = "../../crates/quote" }
+stocknote-review = { path = "../../crates/review" }
+stocknote-condition = { path = "../../crates/condition" }
+stocknote-import = { path = "../../crates/import" }
+serde_json = "1"
+chrono = "0.4"

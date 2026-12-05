@@ -1,0 +1,11 @@
+[package]
+name = "stocknote-review"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "stocknote_review"
+path = "src/lib.rs"
+
+[dependencies]
