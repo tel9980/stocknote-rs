@@ -145,15 +145,30 @@ pub fn analyze(st: &Stock, cfg: &Config) -> Option<Row> {
     if i < 60 {
         return None;
     }
+    let rsi = rsi_wilder(&closes, 14);
+    let a = atr(bars, 14);
+    // Guard at the entry: malformed CSV must produce no row, never a panic
+    // from unwrap() on RSI/ATR below.
+    if closes.len() < 61
+        || !closes.iter().all(|x| x.is_finite())
+        || bars
+            .iter()
+            .any(|b| !b.h.is_finite() || !b.l.is_finite() || !b.v.is_finite())
+        || rsi.is_none()
+        || a.is_none()
+    {
+        return None;
+    }
     let c = closes[i];
     let prev = closes[i - 1];
+    if prev == 0.0 || c == 0.0 {
+        return None;
+    }
     let ma5 = sma(&closes, 5, i);
     let ma20 = sma(&closes, 20, i);
     let ma60 = sma(&closes, 60, i);
     let ma20p = sma(&closes, 20, i - 5);
     let ma60p = sma(&closes, 60, i - 5);
-    let rsi = rsi_wilder(&closes, 14);
-    let a = atr(bars, 14);
     let vols: Vec<f64> = bars.iter().map(|b| b.v).collect();
     let v5: f64 = vols[i - 5..i].iter().sum::<f64>() / 5.0; // slice(-6,-1)
     let v_ratio = vols[i] / if v5 != 0.0 { v5 } else { 1.0 };
@@ -437,7 +452,17 @@ pub fn parse_csv(text: &str) -> Vec<Stock> {
         if p.len() < 8 {
             continue;
         }
-        let num = |s: &str| s.parse::<f64>().unwrap_or(0.0);
+        let num = |s: &str| {
+            let v = s.parse::<f64>().unwrap_or(0.0);
+            // JS Number("NaN") is NaN, but NaN propagates into every indicator and
+            // can slip past the Some guards in analyze(). Treat non-finite input as
+            // zero at the parse boundary so the golden-gated math stays finite.
+            if v.is_finite() {
+                v
+            } else {
+                0.0
+            }
+        };
         let entry = map.entry(p[1].to_string()).or_insert_with(|| Stock {
             code: p[1].to_string(),
             name: if p[2].is_empty() {

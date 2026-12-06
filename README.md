@@ -5,17 +5,19 @@
 ## 状态
 
 - 工作区：`model / db / quote / review / condition / import / signal / web` 八个 crate + `stocknote` CLI。
-- Web shell：`stocknote serve` 起一个本地（127.0.0.1）HTTP 服务，零新依赖（std::net 手写 HTTP/1.1），提供股票列表/笔记/复盘引擎 API 与一个自包含页面。
+- Web shell：`stocknote serve` 起一个本地（127.0.0.1）HTTP 服务，零新依赖（std::net 手写 HTTP/1.1），提供股票/笔记读写与复盘引擎 API 与一个自包含页面。
 - 复盘引擎通过 **13 组 golden 行为逐字节门禁**（来自 astock-review-kit）。
-- SQLite 层兼容 `stocknotes_*.db`（v14 schema，TEXT 字段原样保留；DateTime 兼容 INTEGER ms 与 DATETIME 文本）。
-- 行情层是 `qs_api.dart` 的纯 Rust 端口（GBK 解码、代码前缀、A/HK/US 字段映射），`stocknote quote 600000 00700` 通过 curl 拉实时数据。
+- SQLite 层兼容 `stocknotes_*.db`（v14 schema，TEXT 字段原样保留；DateTime 兼容 INTEGER ms、数字串与 DATETIME 文本）。
+- 行情层是 `qs_api.dart` 的纯 Rust 端口（GBK 解码、代码前缀、A/HK/US 字段映射），`stocknote quote 600000 00700` 通过 curl 拉实时数据，带 15s 进程内 TTL 缓存。
 - 条件判定 = Dart `ConditionStatus` bitmask 与 `_setVarCondition` 的精确端口。
-- Signal 数据源：从你自己的 `tel9980/signal-data` 拉静态 JSON（现价、标签、台账、指数），可把现价批量写回 DB 并把台账生成 Quill 笔记。
+- Signal 数据源：从你自己的 `tel9980/signal-data` 拉静态 JSON（现价、标签、台账、指数），可把现价批量写回 DB、把台账/量化标签生成 Quill 笔记。
+- 健壮性：`ensure_schema` 每次打开幂等补表；现价批量写入走单事务（全成或全败）；CLI 错误统一走 `Result`（无裸 `expect`）；复盘引擎对畸形 CSV 返回空而非 panic；Web 请求按 Content-Length 读体、前端 `textContent` 防 XSS。
 
 ## 本地构建
 
 ```bash
 cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
 cargo build --release -p stocknote-cli
 ./target/release/stocknote init --db /tmp/demo.db
 ./target/release/stocknote list --db /tmp/demo.db
@@ -31,7 +33,7 @@ cargo build --release -p stocknote-cli
 # 拉取最新静态 JSON 到本地缓存（默认 raw.githubusercontent.com/tel9980/signal-data/main/out/）
 stocknote signal-fetch --dir /tmp/sig-cache
 
-# 把 px.json 里的现价批量写回 DB（仅更新 current_price，保留市值/PE/ PB，重算三条件）
+# 把 px.json 里的现价批量写回 DB（仅更新 current_price，保留市值/PE/PB，重算三条件，单事务）
 stocknote signal-px --dir /tmp/sig-cache --db /tmp/demo.db --near 0.03
 
 # 先看差异、不写库（列出每只票 old->new 现价与条件位变化）
@@ -40,6 +42,9 @@ stocknote signal-px --dir /tmp/sig-cache --db /tmp/demo.db --dry-run
 # 把 ledger.json 的研判台账写成一条 Quill 笔记
 stocknote signal-ledger --dir /tmp/sig-cache --db /tmp/demo.db
 
+# 把 quant-tags.json 的量化标签写成一条 Quill 笔记（--codes 可只保留持仓）
+stocknote signal-tags --dir /tmp/sig-cache --db /tmp/demo.db --codes=688656,300026
+
 # 预览任意缓存 JSON
 stocknote signal-show ledger.json --dir /tmp/sig-cache --limit 30
 ```
@@ -47,17 +52,58 @@ stocknote signal-show ledger.json --dir /tmp/sig-cache --limit 30
 ## 本地 Web 界面
 
 ```bash
-# 在 127.0.0.1:8765 起本地 Web shell（只监听本机，无鉴权即是本机可信）
+# 在 127.0.0.1:8765 起本地 Web shell
 stocknote serve --db /tmp/demo.db --port 8765
 # 浏览器打开 http://127.0.0.1:8765
+# 可选：加请求头 X-StockNote-Token 后，API 会校验该 token（多用户机器防本地误触）
 ```
 
-页面包含：持仓/自选列表（现价、买点、条件位）、粘贴 CSV 直接跑复盘引擎、最近笔记列表。API：`GET /api/stocks`、`GET /api/notes`、`POST /api/review`（body 为 CSV）、`GET /api/health`。
+页面包含：持仓/自选列表（现价、买点、条件位）、粘贴 CSV 直接跑复盘引擎、最近笔记列表；并支持新增股票、改/删笔记。
+
+### Web API
+
+| 方法 | 路径 | 说明 | body |
+|---|---|---|---|
+| GET | `/` `/index.html` | 自包含页面 | — |
+| GET | `/api/stocks` | 股票列表（现价/三条件/买点/持仓） | — |
+| POST | `/api/stocks` | 新增股票 | `{"code","name","market_type","current_price",...}` |
+| GET | `/api/notes` | 最近 50 条笔记 | — |
+| PUT | `/api/notes` | 改笔记 | `{"id","title","content"}` |
+| DELETE | `/api/notes?id=N` | 删笔记（也接受 `{"id":N}` body） | — |
+| POST | `/api/review` | 跑复盘引擎，返回 Markdown 报告 | 日线 CSV 文本 |
+| GET | `/api/health` | 健康检查 | — |
+
+所有 `/api/*` 在设置 token 后需带 `X-StockNote-Token` 头。
+
+## 数据库 schema（v14，9 表）
+
+| 表 | 主键 | 关键字段 |
+|---|---|---|
+| `stock_items` | id | code/name/market_type、三维买卖计划 `p_*`、记录 `r_*`、条件位 `c_*`(bitmask) |
+| `note_items` | id | title、content(Quill Delta JSON) |
+| `stock_item_tags` / `stock_tags` | id | 股票标签 + sortOrder |
+| `note_item_tags` / `note_tags` | id | 笔记标签 + sortOrder |
+| `stock_trades` | id | stock_id、price/shares(TEXT)、trade/close_date、开平仓字段 |
+| `message_items` | id | 条件触发消息 |
+| `note_assets` | id | 笔记内资产记录 |
+
+约束：所有原本 TEXT 的价格/市值/PE/PB 字段保持 `Option<String>`（不转 f64，避免读老库时数值漂移）；bool 为 INTEGER 0/1；DateTime 为 INTEGER ms 或 DATETIME 文本。`ensure_schema()` 每次打开都跑 `IF NOT EXISTS`，可安全补齐老库缺的表；`user_version` 升至 14。
+
+## 测试覆盖
+
+- `db`：schema 幂等、股票增删改查、DATETIME 文本解析（非 1970）、批量改价事务原子性、笔记/交易往返、条件位与 Dart 一致。
+- `quote`：代码前缀、A/HK 字段映射、GBK 解码、URL 拼接、TTL 缓存命中。
+- `signal`：JSON 解析（px/tags/ledger/indices）、现价差异/事务应用、台账与量化标签转笔记。
+- `web`：页面/健康/404、股票/笔记读写、复盘引擎端到端。
+- `cli`：参数解析（db_path/signal_opts/need）、未知命令报错、help 干净退出。
+- `review`：13 组 golden 行为门禁（逐字节）。
 
 ## 路线
 
 - [x] 无头核心：db / quote / review / condition / import / CLI
-- [x] Signal 数据源接入（signal-fetch / signal-px / signal-ledger / signal-show）
-- [x] 本地 Web shell（stocknote serve，std::net 零新依赖）
+- [x] Signal 数据源接入（signal-fetch / signal-px / signal-tags / signal-ledger / signal-show）
+- [x] 本地 Web shell（stocknote serve，std::net 零新依赖，读写 API + token）
+- [x] 健壮性 hardening（P0/P1：幂等 schema、事务、错误传播、畸形输入防 panic）
+- [x] 测试补齐（db/cli/web/quote/signal + golden gate）
+- [x] 行情 HTTP 拉取（CLI `quote` 子命令，curl 子进程 + GBK 解码 + TTL 缓存）
 - [ ] Tauri 2 桌面壳（可选；当前 Web shell 已覆盖主要浏览场景）
-- [x] 行情 HTTP 拉取（CLI `quote` 子命令，curl 子进程 + GBK 解码）

@@ -4,8 +4,28 @@
 
 use encoding_rs::GBK;
 use regex::Regex;
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 use stocknote_model::Quote;
+
+/// In-memory quote cache. Tencent quotes are only useful while fresh; a short
+/// TTL avoids hammering the endpoint when the same list is requested twice.
+struct CacheEntry {
+    at: Instant,
+    quotes: Vec<Quote>,
+}
+static CACHE: OnceLock<Mutex<HashMap<String, CacheEntry>>> = OnceLock::new();
+fn cache() -> MutexGuard<'static, HashMap<String, CacheEntry>> {
+    CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+/// Clear the quote cache (mainly for tests / explicit refresh).
+pub fn clear_cache() {
+    cache().clear();
+}
 
 pub fn format_stock_code(input: &str) -> String {
     let code = input.trim();
@@ -138,6 +158,15 @@ pub fn fetch_quotes(codes: &[String]) -> Result<Vec<Quote>, String> {
     if codes.is_empty() {
         return Ok(Vec::new());
     }
+    // Cache key is the exact code-list order; same request within the TTL
+    // window is answered without a network round-trip.
+    let key = codes.join(",");
+    const TTL: Duration = Duration::from_secs(15);
+    if let Some(entry) = cache().get(&key) {
+        if entry.at.elapsed() < TTL {
+            return Ok(entry.quotes.clone());
+        }
+    }
     let url = build_stock_url(codes);
     let output = std::process::Command::new("curl")
         .args(["-fsSL", "--max-time", "20"])
@@ -155,7 +184,23 @@ pub fn fetch_quotes(codes: &[String]) -> Result<Vec<Quote>, String> {
             }
         ));
     }
-    Ok(parse_quotes_gbk(&output.stdout))
+    let quotes = parse_quotes_gbk(&output.stdout);
+    // Refresh the entry, replacing stale data; ignore a poisoned lock.
+    if let Some(entry) = cache().get_mut(&key) {
+        entry.at = Instant::now();
+        entry.quotes = quotes.clone();
+    } else {
+        let mut c = cache();
+        c.clear(); // keep only the latest request, bounded memory
+        c.insert(
+            key,
+            CacheEntry {
+                at: Instant::now(),
+                quotes: quotes.clone(),
+            },
+        );
+    }
+    Ok(quotes)
 }
 
 #[cfg(test)]
@@ -219,5 +264,31 @@ mod tests {
             build_stock_url(&["600000".into(), "00700".into()]),
             "https://qt.gtimg.cn/q=sh600000,hk00700"
         );
+    }
+
+    #[test]
+    fn cache_returns_same_quotes_without_network() {
+        clear_cache();
+        let codes = vec!["600000".to_string()];
+        let mut parts = vec![""; 60];
+        parts[1] = "浦发银行";
+        parts[3] = "10.41";
+        let raw = format!("v_sh600000=\"{}\";", parts.join("~"));
+        {
+            let mut c = cache();
+            c.insert(
+                codes.join(","),
+                CacheEntry {
+                    at: Instant::now(),
+                    quotes: parse_quotes(&raw),
+                },
+            );
+        }
+        // No curl available in unit tests: a cache hit must return the entry.
+        let q = fetch_quotes(&codes).unwrap();
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].name, "浦发银行");
+        assert_eq!(q[0].current_price.as_deref(), Some("10.41"));
+        clear_cache();
     }
 }

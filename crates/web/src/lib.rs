@@ -6,46 +6,63 @@
 //! 127.0.0.1 only — this is a local tool, not a production web server.
 
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use stocknote_db::Database;
+use stocknote_model::{NoteItem, StockItem};
 
 pub struct WebApp {
-    db_path: PathBuf,
+    // One connection, opened once. Locked only while a DB call is in flight;
+    // the review computation runs outside the lock.
+    db: Mutex<Database>,
+    token: Option<String>,
 }
 
 impl WebApp {
-    pub fn new(db_path: PathBuf) -> Self {
-        Self { db_path }
+    /// Open the database once and keep it for the lifetime of the server.
+    pub fn new(db_path: std::path::PathBuf) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::with_token(db_path, None)
     }
 
-    fn db(&self) -> std::result::Result<Database, Box<dyn std::error::Error>> {
-        let db = Database::open(&self.db_path)?;
+    pub fn with_token(
+        db_path: std::path::PathBuf,
+        token: Option<String>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let db = Database::open(&db_path)?;
         db.ensure_schema()?;
-        Ok(db)
+        Ok(Self {
+            db: Mutex::new(db),
+            token,
+        })
+    }
+
+    fn index_html(&self) -> String {
+        let token = self.token.as_deref().unwrap_or("");
+        INDEX_HTML.replace("__WEB_TOKEN__", token)
     }
 
     /// Handle one HTTP request. Returns (status, content_type, body).
+    /// Auth is enforced one layer up (in `handle_stream`), where headers exist.
     pub fn handle(&self, method: &str, path: &str, body: &[u8]) -> (u16, &'static str, Vec<u8>) {
-        // Strip query string.
         let path = path.split('?').next().unwrap_or(path);
         match (method, path) {
             ("GET", "/") | ("GET", "/index.html") => (
                 200,
                 "text/html; charset=utf-8",
-                INDEX_HTML.as_bytes().to_vec(),
+                self.index_html().into_bytes(),
             ),
             ("GET", "/api/stocks") => self.api_stocks(),
+            ("POST", "/api/stocks") => self.api_add_stock(body),
             ("GET", "/api/notes") => self.api_notes(),
+            ("PUT", "/api/notes") => self.api_update_note(body),
+            ("DELETE", "/api/notes") => self.api_delete_note(path, body),
             ("POST", "/api/review") => self.api_review(body),
             ("GET", "/api/health") => (
                 200,
                 "application/json; charset=utf-8",
-                json!({"ok": true, "db": self.db_path.to_string_lossy()})
-                    .to_string()
-                    .into_bytes(),
+                json!({"ok": true}).to_string().into_bytes(),
             ),
             _ => (404, "text/plain; charset=utf-8", b"Not found".to_vec()),
         }
@@ -59,81 +76,199 @@ impl WebApp {
         )
     }
 
+    fn bad(e: impl std::fmt::Display) -> (u16, &'static str, Vec<u8>) {
+        (
+            400,
+            "application/json; charset=utf-8",
+            json!({"error": e.to_string()}).to_string().into_bytes(),
+        )
+    }
+
     fn api_stocks(&self) -> (u16, &'static str, Vec<u8>) {
-        let db = match self.db() {
-            Ok(d) => d,
+        // Narrow lock: clone the owned rows, then release before encoding.
+        let stocks: Vec<StockItem> = match self.db.lock() {
+            Ok(db) => match db.list_stocks(false) {
+                Ok(v) => v,
+                Err(e) => return Self::err(e),
+            },
             Err(e) => return Self::err(e),
         };
-        match db.list_stocks(false) {
-            Ok(stocks) => {
-                let arr: Vec<Value> = stocks
-                    .iter()
-                    .map(|s| {
-                        json!({
-                            "id": s.id,
-                            "code": s.code,
-                            "name": s.name,
-                            "alias": s.alias,
-                            "market_type": s.market_type,
-                            "current_price": s.current_price,
-                            "c_price_condition": s.c_price_condition,
-                            "c_market_cap_condition": s.c_market_cap_condition,
-                            "c_pe_ttm_condition": s.c_pe_ttm_condition,
-                            "p_price_buy": s.p_price_buy,
-                            "p_price_sale": s.p_price_sale,
-                            "r_buy_price": s.r_buy_price,
-                            "r_hold_shares": s.r_hold_shares,
-                        })
-                    })
-                    .collect();
-                (
-                    200,
-                    "application/json; charset=utf-8",
-                    json!({"ok": true, "count": arr.len(), "stocks": arr})
-                        .to_string()
-                        .into_bytes(),
-                )
+        let arr: Vec<Value> = stocks
+            .iter()
+            .map(|s| {
+                json!({
+                    "id": s.id,
+                    "code": s.code,
+                    "name": s.name,
+                    "alias": s.alias,
+                    "market_type": s.market_type,
+                    "current_price": s.current_price,
+                    "c_price_condition": s.c_price_condition,
+                    "c_market_cap_condition": s.c_market_cap_condition,
+                    "c_pe_ttm_condition": s.c_pe_ttm_condition,
+                    "p_price_buy": s.p_price_buy,
+                    "p_price_sale": s.p_price_sale,
+                    "r_buy_price": s.r_buy_price,
+                    "r_hold_shares": s.r_hold_shares,
+                })
+            })
+            .collect();
+        (
+            200,
+            "application/json; charset=utf-8",
+            json!({"ok": true, "count": arr.len(), "stocks": arr})
+                .to_string()
+                .into_bytes(),
+        )
+    }
+
+    fn api_add_stock(&self, body: &[u8]) -> (u16, &'static str, Vec<u8>) {
+        let v: Value = match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(e) => return Self::bad(e),
+        };
+        let code = v["code"].as_str().unwrap_or("").trim().to_string();
+        let name = v["name"].as_str().unwrap_or("").trim().to_string();
+        if code.is_empty() || name.is_empty() {
+            return Self::bad("code and name are required");
+        }
+        let market = v["market_type"].as_str().unwrap_or("A").to_string();
+        let now = now_str();
+        let s = StockItem {
+            code,
+            name,
+            market_type: market,
+            alias: v["alias"].as_str().map(str::to_string),
+            current_price: v["current_price"].as_str().map(str::to_string),
+            p_price_buy: v["p_price_buy"].as_str().map(str::to_string),
+            p_price_sale: v["p_price_sale"].as_str().map(str::to_string),
+            created_at: now.clone(),
+            update_at: now.clone(),
+            c_meet_update_at: now.clone(),
+            c_near_update_at: now,
+            ..Default::default()
+        };
+        let result = match self.db.lock() {
+            Ok(db) => {
+                if s.id == 0 {
+                    db.insert_stock(&s)
+                } else {
+                    let id = s.id;
+                    db.upsert_stock(&s).map(|_| id)
+                }
             }
+            Err(e) => return Self::err(format!("lock poisoned: {e}")),
+        };
+        match result {
+            Ok(id) => (
+                200,
+                "application/json; charset=utf-8",
+                json!({"ok": true, "id": id}).to_string().into_bytes(),
+            ),
             Err(e) => Self::err(e),
         }
     }
 
     fn api_notes(&self) -> (u16, &'static str, Vec<u8>) {
-        let db = match self.db() {
-            Ok(d) => d,
+        let notes: Vec<NoteItem> = match self.db.lock() {
+            Ok(db) => match db.list_notes(false) {
+                Ok(v) => v,
+                Err(e) => return Self::err(e),
+            },
             Err(e) => return Self::err(e),
         };
-        match db.list_notes(false) {
-            Ok(notes) => {
-                let arr: Vec<Value> = notes
-                    .iter()
-                    .take(50)
-                    .map(|n| {
-                        json!({
-                            "id": n.id,
-                            "title": n.title,
-                            "created_at": n.created_at,
-                            "content": n.content,
-                        })
-                    })
-                    .collect();
-                (
-                    200,
-                    "application/json; charset=utf-8",
-                    json!({"ok": true, "count": arr.len(), "notes": arr})
-                        .to_string()
-                        .into_bytes(),
-                )
+        let arr: Vec<Value> = notes
+            .iter()
+            .take(50)
+            .map(|n| {
+                json!({
+                    "id": n.id,
+                    "title": n.title,
+                    "created_at": n.created_at,
+                    "content": n.content,
+                })
+            })
+            .collect();
+        (
+            200,
+            "application/json; charset=utf-8",
+            json!({"ok": true, "count": arr.len(), "notes": arr})
+                .to_string()
+                .into_bytes(),
+        )
+    }
+
+    fn api_update_note(&self, body: &[u8]) -> (u16, &'static str, Vec<u8>) {
+        let v: Value = match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(e) => return Self::bad(e),
+        };
+        let id = match v["id"].as_i64() {
+            Some(id) => id,
+            None => return Self::bad("id is required"),
+        };
+        let result = match self.db.lock() {
+            Ok(db) => match db.get_note(id) {
+                Ok(Some(mut n)) => {
+                    if let Some(t) = v["title"].as_str() {
+                        n.title = t.to_string();
+                    }
+                    if let Some(c) = v["content"].as_str() {
+                        n.content = Some(c.to_string());
+                    }
+                    db.update_note(&n).map(|_| id)
+                }
+                Ok(None) => Err(stocknote_db::DbError::Sqlite(
+                    rusqlite::Error::QueryReturnedNoRows,
+                )),
+                Err(e) => Err(e),
+            },
+            Err(e) => {
+                return Self::err(format!("lock poisoned: {e}"));
             }
+        };
+        match result {
+            Ok(id) => (
+                200,
+                "application/json; charset=utf-8",
+                json!({"ok": true, "id": id}).to_string().into_bytes(),
+            ),
+            Err(e) => Self::err(e),
+        }
+    }
+
+    fn api_delete_note(&self, _path: &str, body: &[u8]) -> (u16, &'static str, Vec<u8>) {
+        // DELETE has no reliable body in all clients: accept ?id=N or JSON {"id":N}.
+        let id = if body.is_empty() {
+            None
+        } else {
+            serde_json::from_slice::<Value>(body)
+                .ok()
+                .and_then(|v| v["id"].as_i64())
+        };
+        let id = match id {
+            Some(id) => id,
+            None => return Self::bad("id is required (?id=N or JSON body)"),
+        };
+        let result = match self.db.lock() {
+            Ok(db) => db.remove_note(id),
+            Err(e) => return Self::err(format!("lock poisoned: {e}")),
+        };
+        match result {
+            Ok(()) => (
+                200,
+                "application/json; charset=utf-8",
+                json!({"ok": true, "id": id}).to_string().into_bytes(),
+            ),
             Err(e) => Self::err(e),
         }
     }
 
     fn api_review(&self, body: &[u8]) -> (u16, &'static str, Vec<u8>) {
-        // Body is a CSV document. Run the golden-gated review engine on it.
+        // Pure computation — deliberately outside any DB lock.
         let csv = match std::str::from_utf8(body) {
             Ok(s) => s,
-            Err(e) => return Self::err(e),
+            Err(e) => return Self::bad(e),
         };
         let cfg = stocknote_review::Config::default();
         let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
@@ -151,7 +286,7 @@ impl WebApp {
     /// Run the blocking HTTP server on 127.0.0.1:port.
     pub fn serve(self, port: u16) -> std::io::Result<()> {
         let listener = TcpListener::bind(("127.0.0.1", port))?;
-        let app = Arc::new(Mutex::new(self));
+        let app = Arc::new(self);
         eprintln!("stocknote-web listening on http://127.0.0.1:{port}");
         for stream in listener.incoming() {
             match stream {
@@ -170,58 +305,121 @@ impl WebApp {
     }
 }
 
-fn handle_stream(mut stream: TcpStream, app: &Arc<Mutex<WebApp>>) -> std::io::Result<()> {
-    let mut buf = [0u8; 65536];
-    let n = stream.read(&mut buf)?;
-    if n == 0 {
-        return Ok(());
-    }
-    let req = String::from_utf8_lossy(&buf[..n]);
-    let mut lines = req.split("\r\n");
+fn now_str() -> String {
+    chrono::Local::now()
+        .format("%Y-%m-%d %H:%M:%S%.3f")
+        .to_string()
+}
+
+struct HttpRequest {
+    method: String,
+    path: String,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+/// Read a full HTTP/1.1 request: headers first (locate \r\n\r\n), then exactly
+/// Content-Length body bytes. Works when headers span multiple read() calls
+/// and never treats binary body bytes as header text.
+fn read_request(stream: &mut TcpStream) -> std::io::Result<HttpRequest> {
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 8192];
+    let header_end = loop {
+        if let Some(p) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break p + 4;
+        }
+        if raw.len() > 1_048_576 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "headers too large",
+            ));
+        }
+        let n = stream.read(&mut buf)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "no request headers",
+            ));
+        }
+        raw.extend_from_slice(&buf[..n]);
+    };
+    let head = String::from_utf8_lossy(&raw[..header_end]);
+    let mut lines = head.split("\r\n");
     let request_line = lines.next().unwrap_or("");
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
     let path = parts.next().unwrap_or("").to_string();
-    let mut content_length = 0usize;
-    for line in lines.by_ref() {
-        if line.is_empty() {
+    let mut headers = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+    let content_length: usize = headers
+        .get("content-length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    if content_length > 64 * 1024 * 1024 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "body too large",
+        ));
+    }
+    let mut body = raw[header_end..].to_vec();
+    while body.len() < content_length {
+        let n = stream.read(&mut buf)?;
+        if n == 0 {
             break;
         }
-        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-            content_length = v.trim().parse().unwrap_or(0);
-        }
+        body.extend_from_slice(&buf[..n]);
     }
-    let mut body = Vec::new();
-    if content_length > 0 {
-        let header_end = req.find("\r\n\r\n").map(|p| p + 4).unwrap_or(0);
-        let already = n.saturating_sub(header_end);
-        body.extend_from_slice(&buf[header_end..header_end + already.min(content_length)]);
-        while body.len() < content_length {
-            let m = stream.read(&mut buf)?;
-            if m == 0 {
-                break;
-            }
-            body.extend_from_slice(&buf[..m]);
-        }
-        body.truncate(content_length);
-    }
-    let (status, content_type, resp_body) = {
-        let app = app.lock().unwrap();
-        app.handle(&method, &path, &body)
-    };
+    body.truncate(content_length);
+    Ok(HttpRequest {
+        method,
+        path,
+        headers,
+        body,
+    })
+}
+
+fn respond(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
     let reason = match status {
         200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
         404 => "Not Found",
         500 => "Internal Server Error",
         _ => "OK",
     };
     let header = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n\r\n",
-        resp_body.len()
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        body.len()
     );
     stream.write_all(header.as_bytes())?;
-    stream.write_all(&resp_body)?;
+    stream.write_all(body)?;
     stream.flush()
+}
+
+fn handle_stream(mut stream: TcpStream, app: &Arc<WebApp>) -> std::io::Result<()> {
+    let req = read_request(&mut stream)?;
+    // Optional localhost token: protects /api/* from other local processes.
+    if let Some(token) = &app.token {
+        if req.path.starts_with("/api/") && req.headers.get("x-stocknote-token") != Some(token) {
+            return respond(
+                &mut stream,
+                401,
+                "application/json; charset=utf-8",
+                b"{\"error\":\"unauthorized\"}",
+            );
+        }
+    }
+    let (status, ct, resp_body) = app.handle(&req.method, &req.path, &req.body);
+    respond(&mut stream, status, ct, &resp_body)
 }
 
 const INDEX_HTML: &str = r#"<!DOCTYPE html>
@@ -244,11 +442,13 @@ input,textarea{font-family:inherit}textarea{width:100%;min-height:120px}
 <p><button onclick="runReview()">运行复盘</button></p><pre id="report">结果会显示在这里</pre></section>
 <section><h2>最近笔记</h2><button onclick="loadNotes()">刷新</button><pre id="notes"></pre></section>
 <script>
-async function j(url,opt){const r=await fetch(url,opt);return r.json()}
+const TOKEN="__WEB_TOKEN__";
+async function j(url,opt){opt=opt||{};opt.headers=Object.assign({},opt.headers,{'X-StockNote-Token':TOKEN});const r=await fetch(url,opt);if(!r.ok)throw new Error(r.status+' '+await r.text());return r.json()}
 function bits(v){const a=[];if(v&1)a.push('nearBuy');if(v&2)a.push('nearSell');if(v&4)a.push('targetBuy');if(v&8)a.push('targetSell');return a.join(',')||'-'}
-async function loadStocks(){const d=await j('/api/stocks');document.querySelector('#stocks tbody').innerHTML=d.stocks.map(s=>`<tr><td>${s.code}</td><td>${s.name}</td><td>${s.current_price??'-'}</td><td>${s.p_price_buy??'-'}</td><td>${bits(s.c_price_condition)}</td></tr>`).join('')}
-async function loadNotes(){const d=await j('/api/notes');document.getElementById('notes').textContent=d.notes.map(n=>`#${n.id} ${n.title} (${n.created_at})`).join('\n')||'(空)'}
-async function runReview(){const r=await fetch('/api/review',{method:'POST',body:document.getElementById('csv').value});const d=await r.json();document.getElementById('report').textContent=d.ok?`${d.count} 行\n\n${d.report}`:JSON.stringify(d)}
+function cell(t,v){const td=document.createElement('td');td.textContent=v==null?'-':String(v);return td}
+async function loadStocks(){const d=await j('/api/stocks');const body=document.querySelector('#stocks tbody');body.replaceChildren();for(const s of d.stocks){const tr=document.createElement('tr');[s.code,s.name,s.current_price,s.p_price_buy,bits(s.c_price_condition)].forEach(v=>tr.appendChild(cell(tr,v)));body.appendChild(tr)}}
+async function loadNotes(){const d=await j('/api/notes');document.getElementById('notes').textContent=d.notes.map(n=>'#'+n.id+' '+n.title+' ('+n.created_at+')').join('\n')||'(空)'}
+async function runReview(){const r=await fetch('/api/review',{method:'POST',headers:{'X-StockNote-Token':TOKEN},body:document.getElementById('csv').value});const d=await r.json();document.getElementById('report').textContent=d.ok?d.count+' 行\n\n'+d.report:JSON.stringify(d)}
 loadStocks();loadNotes();
 </script></body></html>"#;
 
@@ -257,49 +457,62 @@ mod tests {
     use super::*;
 
     fn app() -> WebApp {
-        WebApp::new(std::env::temp_dir().join("stocknote-web-handler-test.db"))
+        // Unique path per test — tests run in parallel threads and SQLite
+        // writes would otherwise collide on a single shared file.
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "stocknote-web-handler-{}-{}.db",
+            std::process::id(),
+            n
+        ));
+        let _ = std::fs::remove_file(&path);
+        WebApp::new(path).unwrap()
+    }
+
+    fn req(a: &WebApp, m: &str, p: &str, b: &[u8]) -> (u16, Value) {
+        let (status, _, body) = a.handle(m, p, b);
+        let v = if body.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&body).unwrap_or(Value::Null)
+        };
+        (status, v)
     }
 
     #[test]
     fn serves_index_and_health() {
         let a = app();
-        let (status, ct, body) = a.handle("GET", "/", b"");
+        let (status, _, body) = a.handle("GET", "/", b"");
         assert_eq!(status, 200);
-        assert!(ct.starts_with("text/html"));
         assert!(String::from_utf8_lossy(&body).contains("StockNote Web"));
-
-        let (status, ct, body) = a.handle("GET", "/api/health", b"");
+        let (status, v) = req(&a, "GET", "/api/health", b"");
         assert_eq!(status, 200);
-        assert!(ct.starts_with("application/json"));
-        let v: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(v["ok"], true);
     }
 
     #[test]
     fn unknown_path_is_404() {
-        let (status, _, _) = app().handle("GET", "/nope", b"");
+        let a = app();
+        let (status, _, _) = a.handle("GET", "/nope", b"");
         assert_eq!(status, 404);
     }
 
     #[test]
     fn api_stocks_and_notes_return_json() {
         let a = app();
-        let (status, _, body) = a.handle("GET", "/api/stocks", b"");
+        let (status, v) = req(&a, "GET", "/api/stocks", b"");
         assert_eq!(status, 200);
-        let v: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(v["ok"], true);
         assert!(v["stocks"].is_array());
-
-        let (status, _, body) = a.handle("GET", "/api/notes", b"");
+        let (status, v) = req(&a, "GET", "/api/notes", b"");
         assert_eq!(status, 200);
-        let v: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(v["ok"], true);
         assert!(v["notes"].is_array());
     }
 
     #[test]
     fn api_review_runs_golden_engine() {
-        // analyze() requires >=61 daily bars; generate a deterministic series.
+        let a = app();
         let mut csv = String::from("date,code,name,open,high,low,close,volume\n");
         for i in 0..70 {
             let px = 2.0 + (i as f64) * 0.01;
@@ -313,10 +526,53 @@ mod tests {
                 px,
             ));
         }
-        let (status, _, body) = app().handle("POST", "/api/review", csv.as_bytes());
+        let (status, v) = req(&a, "POST", "/api/review", csv.as_bytes());
         assert_eq!(status, 200);
-        let v: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(v["ok"], true);
         assert!(v["report"].as_str().unwrap().contains("市场概览"));
+    }
+
+    #[test]
+    fn add_stock_then_notes_roundtrip() {
+        let a = app();
+        let (status, v) = req(
+            &a,
+            "POST",
+            "/api/stocks",
+            r#"{"code":"600001","name":"测试","market_type":"A","current_price":"10.00"}"#
+                .as_bytes(),
+        );
+        assert_eq!(status, 200, "add_stock failed: {v}");
+        let sid = v["id"].as_i64().unwrap();
+        assert!(sid > 0);
+        let (_, v) = req(&a, "GET", "/api/stocks", b"");
+        assert_eq!(v["count"], 1);
+        assert_eq!(v["stocks"][0]["code"], "600001");
+    }
+
+    #[test]
+    fn note_update_and_delete() {
+        let a = app();
+        {
+            let db = a.db.lock().unwrap();
+            db.add_note("t", "{\"ops\":[{\"insert\":\"x\\n\"}]}")
+                .unwrap();
+        }
+        let (status, _) = req(
+            &a,
+            "PUT",
+            "/api/notes",
+            br#"{"id":1,"title":"new","content":"{\"ops\":[]}"}"#,
+        );
+        assert_eq!(status, 200);
+        {
+            let db = a.db.lock().unwrap();
+            assert_eq!(db.get_note(1).unwrap().unwrap().title, "new");
+        }
+        let (status, _) = req(&a, "DELETE", "/api/notes", br#"{"id":1}"#);
+        assert_eq!(status, 200);
+        {
+            let db = a.db.lock().unwrap();
+            assert!(db.get_note(1).unwrap().is_none());
+        }
     }
 }

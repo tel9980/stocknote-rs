@@ -318,20 +318,18 @@ pub fn preview_px(db: &Database, px: &PxFile, near_points: f64) -> Result<Vec<Px
 
 /// Update `stock_items.current_price` for every code present in both the DB
 /// and the Signal px snapshot, recomputing the three condition bitmasks.
+/// All writes happen in one transaction: a mid-batch failure rolls back.
 /// Returns (matched, changed).
-pub fn apply_px(db: &Database, px: &PxFile, near_points: f64) -> Result<(usize, usize)> {
+pub fn apply_px(db: &mut Database, px: &PxFile, near_points: f64) -> Result<(usize, usize)> {
     let stocks = db.list_stocks(false)?;
-    let mut matched = 0usize;
-    let mut changed = 0usize;
+    let mut updates = Vec::new();
     for s in stocks {
         if let Some(q) = px.lookup(&s.code) {
-            matched += 1;
-            let (_, c) = db.apply_price_only(s.id, &price_string(q.price), near_points)?;
-            if c {
-                changed += 1;
-            }
+            updates.push((s.id, price_string(q.price)));
         }
     }
+    let matched = updates.len();
+    let changed = db.apply_prices_in_tx(&updates, near_points)?;
     Ok((matched, changed))
 }
 
@@ -374,6 +372,42 @@ pub fn write_ledger_note(db: &Database, ledger: &LedgerFile) -> Result<i64> {
     Ok(db.add_note(&title, &ledger_to_quill_delta(ledger))?)
 }
 
+/// Render quant-tags as a Quill Delta note. If `only_codes` is non-empty,
+/// include only those codes (e.g. the current holdings); otherwise include all.
+pub fn quant_tags_to_quill_delta(tags: &QuantTagsFile, only_codes: &[String]) -> String {
+    let mut lines = vec![
+        format!("Signal 量化标签 · 更新 {}", tags.updated),
+        format!("共 {} 只", tags.stocks.len()),
+        String::new(),
+    ];
+    for (code, st) in &tags.stocks {
+        if !only_codes.is_empty() && !only_codes.iter().any(|c| c == code) {
+            continue;
+        }
+        lines.push(format!("【{code} {}】{}", st.name, st.tags.join(" / ")));
+        for (tag, why) in &st.why {
+            lines.push(format!("  {tag}：{why}"));
+        }
+    }
+    let mut ops = serde_json::json!({"ops": []});
+    if let Some(arr) = ops.get_mut("ops").and_then(|v| v.as_array_mut()) {
+        for line in lines {
+            arr.push(serde_json::json!({"insert": format!("{line}\n")}));
+        }
+    }
+    ops.to_string()
+}
+
+/// Write the Signal quant-tags into the stocknote DB as a note.
+pub fn write_quant_tags_note(
+    db: &Database,
+    tags: &QuantTagsFile,
+    only_codes: &[String],
+) -> Result<i64> {
+    let title = format!("_signal 标签 {}", tags.updated);
+    Ok(db.add_note(&title, &quant_tags_to_quill_delta(tags, only_codes))?)
+}
+
 /// Build a condition-mask row directly from a px quote + a stock's targets.
 /// Exposed so callers can preview without touching the DB.
 pub fn preview_condition(price: f64, buy: Option<&str>, sell: Option<&str>, near: f64) -> i64 {
@@ -414,6 +448,13 @@ mod tests {
         assert_eq!(s.name, "浩欧博");
         assert_eq!(s.tags, vec!["放量上攻"]);
         assert!(t.tags_for("000000").is_none());
+        // Quant tags can be rendered as a note — all, or filtered to holdings.
+        let all = quant_tags_to_quill_delta(&t, &[]);
+        assert!(all.contains("688656"));
+        let v: serde_json::Value = serde_json::from_str(&all).unwrap();
+        assert!(v["ops"].as_array().unwrap().len() >= 3);
+        let filtered = quant_tags_to_quill_delta(&t, &["600000".to_string()]);
+        assert!(!filtered.contains("688656"));
     }
 
     #[test]
@@ -436,7 +477,7 @@ mod tests {
 
     #[test]
     fn apply_px_and_write_ledger() {
-        let db = Database::open_in_memory().unwrap();
+        let mut db = Database::open_in_memory().unwrap();
         db.ensure_schema().unwrap();
         // insert a stock whose code exists in px
         let mut s = stocknote_model::StockItem::default();
@@ -452,7 +493,7 @@ mod tests {
         s.p_price_sale = Some("2.50".to_string());
         db.upsert_stock(&s).unwrap();
         let px = parse_px(PX.as_bytes()).unwrap();
-        let (matched, changed) = apply_px(&db, &px, 0.03).unwrap();
+        let (matched, changed) = apply_px(&mut db, &px, 0.03).unwrap();
         assert_eq!(matched, 1);
         assert_eq!(changed, 1);
         let got = db.get_stock(1).unwrap().unwrap();
@@ -469,7 +510,7 @@ mod tests {
 
     #[test]
     fn preview_px_matches_apply_and_does_not_write() {
-        let db = Database::open_in_memory().unwrap();
+        let mut db = Database::open_in_memory().unwrap();
         db.ensure_schema().unwrap();
         let mut s = stocknote_model::StockItem::default();
         s.id = 1;
@@ -498,7 +539,7 @@ mod tests {
         );
 
         // Applying once must produce exactly the previewed end state.
-        let (matched, changed) = apply_px(&db, &px, 0.03).unwrap();
+        let (matched, changed) = apply_px(&mut db, &px, 0.03).unwrap();
         assert_eq!(matched, 1);
         assert_eq!(changed, 1);
         let got = db.get_stock(1).unwrap().unwrap();

@@ -1,7 +1,10 @@
 //! stocknote-rs CLI — headless core of the all-Rust stock notes app.
+use std::error::Error;
 use std::path::PathBuf;
 use stocknote_db::Database;
 use stocknote_review::Config;
+
+type R = Result<(), Box<dyn Error>>;
 
 fn usage() {
     eprintln!("stocknote-rs 0.1.0 — all-Rust stock notes core");
@@ -22,6 +25,7 @@ fn usage() {
         "  stocknote signal-px [--dir PATH] [--db PATH] [--near N] [--dry-run]  apply px.json to DB prices"
     );
     eprintln!("  stocknote signal-ledger [--dir PATH] [--db PATH]  write ledger.json as a note");
+    eprintln!("  stocknote signal-tags [--dir PATH] [--db PATH] [--codes a,b]  write quant-tags.json as a note");
     eprintln!(
         "  stocknote signal-show <file> [--dir PATH] [--limit N]  pretty-print a cached JSON"
     );
@@ -78,11 +82,21 @@ fn signal_opts(
     (dir, base, near, limit, rest)
 }
 
-fn main() {
+fn need<'a>(rest: &'a [String], what: &str) -> Result<&'a str, Box<dyn Error>> {
+    rest.first()
+        .map(String::as_str)
+        .ok_or_else(|| format!("{what} requires a file/argument").into())
+}
+
+fn run() -> R {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    run_with_args(args)
+}
+
+fn run_with_args(args: Vec<String>) -> R {
     if args.is_empty() || args[0] == "help" || args[0] == "-h" {
         usage();
-        return;
+        return Ok(());
     }
     let cmd = args[0].clone();
     let tail: Vec<String> = args.into_iter().skip(1).collect();
@@ -90,16 +104,15 @@ fn main() {
 
     match cmd.as_str() {
         "init" => {
-            let db = Database::open(&path).expect("open db");
-            db.ensure_schema().expect("ensure schema");
+            let db = Database::open(&path)?;
+            db.ensure_schema()?;
             db.seed_default_tags().ok();
             println!("OK: schema v14 ready at {}", path.display());
         }
         "list" => {
-            let db = Database::open(&path).expect("open db");
-            db.ensure_schema().expect("ensure schema");
-            let stocks = db.list_stocks(false).expect("list stocks");
-            for s in stocks {
+            let db = Database::open(&path)?;
+            db.ensure_schema()?;
+            for s in db.list_stocks(false)? {
                 let h = stocknote_condition::holding(&s);
                 println!(
                     "{} {} {} price={:?} cap={:?} pe={:?} profit={:?}",
@@ -114,62 +127,48 @@ fn main() {
             }
         }
         "quote" => {
-            let codes: Vec<String> = rest.clone();
-            if codes.is_empty() {
-                eprintln!("quote needs at least one code");
-                std::process::exit(2);
+            if rest.is_empty() {
+                return Err("quote needs at least one code".into());
             }
-            match stocknote_quote::fetch_quotes(&codes) {
-                Ok(quotes) => {
-                    for q in quotes {
-                        println!("{}", serde_json::to_string(&q).unwrap());
-                    }
-                }
-                Err(e) => {
-                    eprintln!("quote fetch failed: {e}");
-                    std::process::exit(1);
-                }
+            for q in stocknote_quote::fetch_quotes(&rest)? {
+                println!("{}", serde_json::to_string(&q)?);
             }
         }
         "parse" => {
-            let file = rest.first().expect("parse needs a file");
-            let bytes = std::fs::read(file).expect("read file");
+            let file = need(&rest, "parse")?;
+            let bytes = std::fs::read(file)?;
             for q in stocknote_quote::parse_quotes_gbk(&bytes) {
-                println!("{}", serde_json::to_string(&q).unwrap());
+                println!("{}", serde_json::to_string(&q)?);
             }
         }
         "review" => {
-            let file = rest.first().expect("review needs a CSV file");
-            let csv = std::fs::read_to_string(file).expect("read CSV");
+            let csv = std::fs::read_to_string(need(&rest, "review")?)?;
             let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
             let date = chrono::Local::now().format("%Y-%m-%d").to_string();
-            let md =
-                stocknote_import::review_csv_to_markdown(&csv, &Config::default(), &now, &date);
-            println!("{md}");
+            println!(
+                "{}",
+                stocknote_import::review_csv_to_markdown(&csv, &Config::default(), &now, &date)
+            );
         }
         "note" => {
-            let file = rest.first().expect("note needs a CSV file");
-            let csv = std::fs::read_to_string(file).expect("read CSV");
-            let db = Database::open(&path).expect("open db");
-            db.ensure_schema().expect("ensure schema");
+            let csv = std::fs::read_to_string(need(&rest, "note")?)?;
+            let db = Database::open(&path)?;
+            db.ensure_schema()?;
             let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
             let date = chrono::Local::now().format("%Y-%m-%d").to_string();
-            let id = stocknote_import::write_db_report(&db, &csv, &Config::default(), &now, &date)
-                .expect("write note");
+            let id = stocknote_import::write_db_report(&db, &csv, &Config::default(), &now, &date)?;
             println!("OK: note #{id} written to {}", path.display());
         }
         "conditions" => {
-            let db = Database::open(&path).expect("open db");
-            db.ensure_schema().expect("ensure schema");
-            let stocks = db.list_stocks(false).expect("list");
-            for row in stocknote_condition::evaluate_all(&stocks, 0.03) {
-                println!("{}", serde_json::to_string(&row).unwrap());
+            let db = Database::open(&path)?;
+            db.ensure_schema()?;
+            for row in stocknote_condition::evaluate_all(&db.list_stocks(false)?, 0.03) {
+                println!("{}", serde_json::to_string(&row)?);
             }
         }
         "export-notes" => {
-            let db = Database::open(&path).expect("open db");
-            let notes = db.list_notes(false).expect("list notes");
-            println!("{}", serde_json::to_string_pretty(&notes).unwrap());
+            let db = Database::open(&path)?;
+            println!("{}", serde_json::to_string_pretty(&db.list_notes(false)?)?);
         }
         "signal-fetch" => {
             use stocknote_signal::{Cache, Source, DEFAULT_BASE_URL};
@@ -186,18 +185,12 @@ fn main() {
             } else {
                 rest
             };
-            let source = match base {
-                Some(b) => Source::Http(b),
-                None => Source::Http(DEFAULT_BASE_URL.to_string()),
-            };
-            let cache = Cache::new(dir.clone(), source);
+            let source = Source::Http(base.unwrap_or_else(|| DEFAULT_BASE_URL.to_string()));
+            let cache = Cache::new(dir, source);
             for n in &names {
                 match cache.fetch(n) {
-                    Ok(p) => println!("OK: {} -> {}", n, p.display()),
-                    Err(e) => {
-                        eprintln!("ERR: {e}");
-                        std::process::exit(1);
-                    }
+                    Ok(p) => println!("OK: {n} -> {}", p.display()),
+                    Err(e) => return Err(format!("fetch {n}: {e}").into()),
                 }
             }
         }
@@ -206,14 +199,11 @@ fn main() {
             let (dir, _base, near, _limit, rest) = signal_opts(tail.iter().cloned());
             let dry_run = rest.iter().any(|a| a == "--dry-run");
             let cache = Cache::new(&dir, Source::Local(dir.clone()));
-            let bytes = cache
-                .load("px.json")
-                .expect("px.json missing — run signal-fetch first");
-            let px = parse_px(&bytes).expect("parse px.json");
-            let db = Database::open(&path).expect("open db");
-            db.ensure_schema().expect("ensure schema");
+            let px = parse_px(&cache.load("px.json")?)?;
+            let mut db = Database::open(&path)?;
+            db.ensure_schema()?;
             if dry_run {
-                let diffs = preview_px(&db, &px, near).expect("preview px");
+                let diffs = preview_px(&db, &px, near)?;
                 let changed: Vec<_> = diffs.iter().filter(|d| d.changed()).collect();
                 println!(
                     "DRY-RUN: snapshot {} — matched {} stocks, {} would change",
@@ -222,10 +212,10 @@ fn main() {
                     changed.len()
                 );
                 for d in &changed {
-                    let price_mark = if d.price_changed() { "!" } else { " " };
+                    let mark = if d.price_changed() { "!" } else { " " };
                     println!(
                         "  {}{} {}  {} -> {}  cond {} -> {}",
-                        price_mark,
+                        mark,
                         d.code,
                         d.name,
                         d.old_price.as_deref().unwrap_or("-"),
@@ -238,8 +228,7 @@ fn main() {
                     println!("  (no changes)");
                 }
             } else {
-                let (matched, changed) =
-                    stocknote_signal::apply_px(&db, &px, near).expect("apply px");
+                let (matched, changed) = stocknote_signal::apply_px(&mut db, &px, near)?;
                 println!(
                     "OK: snapshot {} — matched {matched} stocks, {changed} condition changes",
                     px.at
@@ -250,25 +239,42 @@ fn main() {
             use stocknote_signal::{parse_ledger, write_ledger_note, Cache, Source};
             let (dir, _base, _near, _limit, _rest) = signal_opts(tail.iter().cloned());
             let cache = Cache::new(&dir, Source::Local(dir.clone()));
-            let bytes = cache
-                .load("ledger.json")
-                .expect("ledger.json missing — run signal-fetch first");
-            let ledger = parse_ledger(&bytes).expect("parse ledger.json");
-            let db = Database::open(&path).expect("open db");
-            db.ensure_schema().expect("ensure schema");
-            let id = write_ledger_note(&db, &ledger).expect("write ledger note");
+            let ledger = parse_ledger(&cache.load("ledger.json")?)?;
+            let db = Database::open(&path)?;
+            db.ensure_schema()?;
+            let id = write_ledger_note(&db, &ledger)?;
             println!(
                 "OK: ledger note #{id} written ({} entries, snapshot {})",
                 ledger.entries.len(),
                 ledger.updated
             );
         }
+        "signal-tags" => {
+            use stocknote_signal::{parse_quant_tags, write_quant_tags_note, Cache, Source};
+            let (dir, _base, _near, _limit, rest) = signal_opts(tail.iter().cloned());
+            let codes: Vec<String> = rest
+                .iter()
+                .find_map(|a| a.strip_prefix("--codes="))
+                .map(|s| s.split(',').map(str::to_string).collect())
+                .unwrap_or_default();
+            let cache = Cache::new(&dir, Source::Local(dir.clone()));
+            let tags = parse_quant_tags(&cache.load("quant-tags.json")?)?;
+            let db = Database::open(&path)?;
+            db.ensure_schema()?;
+            let id = write_quant_tags_note(&db, &tags, &codes)?;
+            println!(
+                "OK: quant-tags note #{id} written ({} stocks, snapshot {}, filter {})",
+                tags.stocks.len(),
+                tags.updated,
+                if codes.is_empty() { "all" } else { "selected" }
+            );
+        }
         "signal-show" => {
             let (dir, _base, _near, limit, rest) = signal_opts(tail.iter().cloned());
-            let name = rest.first().expect("signal-show needs a file name");
-            let bytes = std::fs::read(dir.join(name)).expect("read cached file");
-            let v: serde_json::Value = serde_json::from_slice(&bytes).expect("parse JSON");
-            let pretty = serde_json::to_string_pretty(&v).unwrap();
+            let name = need(&rest, "signal-show")?;
+            let bytes = std::fs::read(dir.join(name))?;
+            let v: serde_json::Value = serde_json::from_slice(&bytes)?;
+            let pretty = serde_json::to_string_pretty(&v)?;
             for line in pretty.lines().take(limit) {
                 println!("{line}");
             }
@@ -282,19 +288,82 @@ fn main() {
             while let Some(a) = it.next() {
                 if a == "--port" {
                     if let Some(p) = it.next() {
-                        port = p.parse().unwrap_or(8765);
+                        port = p.parse().map_err(|_| "invalid --port")?;
                     }
                 }
             }
-            let app = stocknote_web::WebApp::new(path.clone());
-            if let Err(e) = app.serve(port) {
-                eprintln!("server error: {e}");
-                std::process::exit(1);
-            }
+            let app = stocknote_web::WebApp::new(path.clone())?;
+            app.serve(port)?;
         }
         _ => {
             usage();
-            std::process::exit(2);
+            return Err(format!("unknown command: {cmd}").into());
         }
+    }
+    Ok(())
+}
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn db_path_extracts_db_and_leaves_rest() {
+        let args = vec![
+            "--db".to_string(),
+            "/tmp/x.db".to_string(),
+            "list".to_string(),
+        ];
+        let (p, rest) = db_path(args.into_iter());
+        assert_eq!(p, PathBuf::from("/tmp/x.db"));
+        assert_eq!(rest, vec!["list".to_string()]);
+    }
+
+    #[test]
+    fn signal_opts_parses_all_flags() {
+        let args = vec![
+            "--dir".to_string(),
+            "/tmp/d".to_string(),
+            "--base".to_string(),
+            "http://x".to_string(),
+            "--near".to_string(),
+            "0.05".to_string(),
+            "--limit".to_string(),
+            "7".to_string(),
+            "--dry-run".to_string(),
+        ];
+        let (dir, base, near, limit, rest) = signal_opts(args.into_iter());
+        assert_eq!(dir, PathBuf::from("/tmp/d"));
+        assert_eq!(base.as_deref(), Some("http://x"));
+        assert!((near - 0.05).abs() < 1e-9);
+        assert_eq!(limit, 7);
+        assert_eq!(rest, vec!["--dry-run".to_string()]);
+    }
+
+    #[test]
+    fn need_reports_missing_argument() {
+        let empty: Vec<String> = vec![];
+        assert!(need(&empty, "review").is_err());
+        let one = vec!["file.csv".to_string()];
+        assert_eq!(need(&one, "review").unwrap(), "file.csv");
+    }
+
+    #[test]
+    fn unknown_command_is_an_error_not_silent_exit() {
+        let err = run_with_args(vec!["definitely-not-a-command".to_string()]).unwrap_err();
+        assert!(err.to_string().contains("unknown command"));
+    }
+
+    #[test]
+    fn help_exits_cleanly() {
+        assert!(run_with_args(vec!["help".to_string()]).is_ok());
+        assert!(run_with_args(vec!["-h".to_string()]).is_ok());
     }
 }

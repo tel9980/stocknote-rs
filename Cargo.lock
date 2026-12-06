@@ -469,9 +469,11 @@ name = "stocknote-web"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "rusqlite",
  "serde_json",
  "stocknote-db",
  "stocknote-import",
+ "stocknote-model",
  "stocknote-review",
 ]
 

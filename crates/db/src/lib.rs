@@ -36,13 +36,25 @@ fn parse_dt_value(v: rusqlite::types::ValueRef<'_>, i: usize) -> rusqlite::Resul
         rusqlite::types::ValueRef::Real(x) => Ok(x as i64),
         rusqlite::types::ValueRef::Text(t) => {
             let raw = String::from_utf8_lossy(t);
-            match raw.trim().parse::<i64>() {
-                Ok(v) => Ok(v),
-                Err(_) => {
-                    eprintln!("DT_DEBUG col={i} text={:?}", raw);
-                    Ok(0)
+            let raw = raw.trim();
+            // Numeric string (epoch millis) — Drift sometimes stores ints as TEXT.
+            if let Ok(v) = raw.parse::<i64>() {
+                return Ok(v);
+            }
+            // Drift's DATETIME text form, e.g. "2023-11-15 06:13:20.000".
+            // Treat it as local wall-clock time, the same way Dart's DateTime.parse does.
+            if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S%.3f")
+                .or_else(|_| chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S"))
+            {
+                if let Some(ms) = dt.and_local_timezone(chrono::Local).earliest() {
+                    return Ok(ms.timestamp_millis());
                 }
             }
+            Err(rusqlite::Error::InvalidColumnType(
+                i,
+                "datetime".into(),
+                rusqlite::types::Type::Text,
+            ))
         }
         other => Err(rusqlite::Error::InvalidColumnType(
             i,
@@ -91,42 +103,52 @@ impl Database {
     /// Create all tables if absent — matches Drift v14 final shape.
     /// Safe to run against an existing stocknotes_*.db (IF NOT EXISTS).
     pub fn ensure_schema(&self) -> Result<()> {
+        // SCHEMA_SQL is entirely IF NOT EXISTS / CREATE INDEX IF NOT EXISTS, so it
+        // is safe — and necessary — to run on every open: a stocknotes_*.db created
+        // by an older Drift version may be missing tables added in v10/v12.
+        self.conn.execute_batch(SCHEMA_SQL)?;
         let v: i32 = self
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap_or(0);
-        if v == 0 {
-            self.conn.execute_batch(SCHEMA_SQL)?;
+        if v < SCHEMA_VERSION {
             self.conn
                 .pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
-        // v1..v14 migrations are additive; ensure columns exist for older DBs
+        // v1..v14 migrations are additive; ensure columns exist for older DBs.
         self.ensure_column("stock_items", "alias", "TEXT")?;
         self.ensure_column("note_assets", "close_date", "INTEGER")?;
         Ok(())
     }
 
-    fn ensure_column(&self, table: &str, col: &str, ty: &str) -> Result<()> {
-        let sql = format!("ALTER TABLE {table} ADD COLUMN {col} {ty}");
-        match self.conn.execute(&sql, []) {
-            Ok(_) => Ok(()),
-            Err(rusqlite::Error::SqliteFailure(e, _))
-                if e.code == rusqlite::ErrorCode::CannotOpen
-                    || e.extended_code == 1 /* duplicate column */ =>
-            {
-                Ok(())
+    fn has_column(&self, table: &str, col: &str) -> Result<bool> {
+        let sql = format!("PRAGMA table_info({table})");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+        for name in rows {
+            if name? == col {
+                return Ok(true);
             }
-            Err(e) => Err(e.into()),
         }
+        Ok(false)
+    }
+
+    fn ensure_column(&self, table: &str, col: &str, ty: &str) -> Result<()> {
+        if self.has_column(table, col)? {
+            return Ok(());
+        }
+        let sql = format!("ALTER TABLE {table} ADD COLUMN {col} {ty}");
+        self.conn.execute(&sql, [])?;
+        Ok(())
     }
 
     // ---- StockItems ----
 
     pub fn list_stocks(&self, include_deleted: bool) -> Result<Vec<StockItem>> {
         let sql = if include_deleted {
-            "SELECT * FROM stock_items ORDER BY op_top DESC, id DESC".to_string()
+            format!("SELECT {STOCK_COLS} FROM stock_items ORDER BY op_top DESC, id DESC")
         } else {
-            "SELECT * FROM stock_items WHERE op_delete=0 ORDER BY op_top DESC, id DESC".to_string()
+            format!("SELECT {STOCK_COLS} FROM stock_items WHERE op_delete=0 ORDER BY op_top DESC, id DESC")
         };
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map([], map_stock)?;
@@ -139,7 +161,11 @@ impl Database {
 
     pub fn get_stock(&self, id: i64) -> Result<Option<StockItem>> {
         self.conn
-            .query_row("SELECT * FROM stock_items WHERE id=?1", [id], map_stock)
+            .query_row(
+                &format!("SELECT {STOCK_COLS} FROM stock_items WHERE id=?1"),
+                [id],
+                map_stock,
+            )
             .optional()
             .map_err(Into::into)
     }
@@ -147,7 +173,9 @@ impl Database {
     pub fn find_stock_by_code(&self, code: &str) -> Result<Option<StockItem>> {
         self.conn
             .query_row(
-                "SELECT * FROM stock_items WHERE code=?1 AND op_delete=0 LIMIT 1",
+                &format!(
+                    "SELECT {STOCK_COLS} FROM stock_items WHERE code=?1 AND op_delete=0 LIMIT 1"
+                ),
                 [code],
                 map_stock,
             )
@@ -191,6 +219,31 @@ impl Database {
             ],
         )?;
         Ok(s.id)
+    }
+
+    /// Insert a brand-new stock with AUTOINCREMENT id. Returns the new row id.
+    pub fn insert_stock(&self, s: &StockItem) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO stock_items
+             (created_at,update_at,market_type,name,code,alias,current_price,pe_ratio_ttm,total_market_cap,pb_ratio,dividend_ratio,
+              op_top,op_collect,op_delete,op_buy,
+              p_price_buy,p_price_sale,p_price_remark,p_market_cap_buy,p_market_cap_sale,p_market_remark,
+              p_pe_ttm_buy,p_pe_ttm_sale,p_pe_ttm_remark,
+              r_all_remark,r_event_remark,r_buy_price,r_hold_shares,r_note,r_hold_status,
+              c_meet_update_at,c_near_update_at,c_price_condition,c_market_cap_condition,c_pe_ttm_condition)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35)",
+            params![
+                s.created_at, s.update_at, s.market_type, s.name, s.code, s.alias,
+                s.current_price, s.pe_ratio_ttm, s.total_market_cap, s.pb_ratio, s.dividend_ratio,
+                s.op_top as i64, s.op_collect as i64, s.op_delete as i64, s.op_buy as i64,
+                s.p_price_buy, s.p_price_sale, s.p_price_remark,
+                s.p_market_cap_buy, s.p_market_cap_sale, s.p_market_remark,
+                s.p_pe_ttm_buy, s.p_pe_ttm_sale, s.p_pe_ttm_remark,
+                s.r_all_remark, s.r_event_remark, s.r_buy_price, s.r_hold_shares, s.r_note, s.r_hold_status,
+                s.c_meet_update_at, s.c_near_update_at, s.c_price_condition, s.c_market_cap_condition, s.c_pe_ttm_condition,
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
     }
 
     /// Apply a quote to a stock: update price/market cap/PE/PB and recompute conditions.
@@ -284,13 +337,88 @@ impl Database {
         Ok((s, changed))
     }
 
+    /// Apply a batch of price-only updates in ONE transaction.
+    /// A failure mid-way rolls everything back — no half-updated database.
+    pub fn apply_prices_in_tx(
+        &mut self,
+        updates: &[(i64, String)],
+        near_points: f64,
+    ) -> Result<usize> {
+        let mut changed = 0usize;
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT {STOCK_COLS} FROM stock_items WHERE id=?1 AND op_delete=0"
+            ))?;
+            for (id, price) in updates {
+                let mut s: StockItem = stmt.query_row([id], map_stock)?;
+                s.current_price = Some(price.clone());
+                s.update_at = now_str();
+                let cur = s.current_price.as_deref();
+                let cap = s.total_market_cap.as_deref();
+                let pe = s.pe_ratio_ttm.as_deref();
+                let meet = (
+                    condition_one(
+                        calc_point(s.p_price_buy.as_deref(), cur),
+                        calc_point(s.p_price_sale.as_deref(), cur),
+                        near_points,
+                    ),
+                    condition_one(
+                        calc_point(s.p_market_cap_buy.as_deref(), cap),
+                        calc_point(s.p_market_cap_sale.as_deref(), cap),
+                        near_points,
+                    ),
+                    condition_one(
+                        calc_point(s.p_pe_ttm_buy.as_deref(), pe),
+                        calc_point(s.p_pe_ttm_sale.as_deref(), pe),
+                        near_points,
+                    ),
+                );
+                if s.c_price_condition != meet.0
+                    || s.c_market_cap_condition != meet.1
+                    || s.c_pe_ttm_condition != meet.2
+                {
+                    changed += 1;
+                    s.c_meet_update_at = now_str();
+                }
+                s.c_price_condition = meet.0;
+                s.c_market_cap_condition = meet.1;
+                s.c_pe_ttm_condition = meet.2;
+                // Inline the upsert using the transaction connection.
+                tx.execute(
+                    "UPDATE stock_items SET current_price=?2, update_at=?3, c_meet_update_at=?4,
+                     c_price_condition=?5, c_market_cap_condition=?6, c_pe_ttm_condition=?7
+                     WHERE id=?1",
+                    params![
+                        id,
+                        s.current_price,
+                        s.update_at,
+                        s.c_meet_update_at,
+                        s.c_price_condition,
+                        s.c_market_cap_condition,
+                        s.c_pe_ttm_condition,
+                    ],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
     // ---- Notes ----
+
+    /// Delete a note by id (hard delete) — used by the local Web UI.
+    pub fn remove_note(&self, id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM note_items WHERE id=?1", [id])?;
+        Ok(())
+    }
 
     pub fn list_notes(&self, include_deleted: bool) -> Result<Vec<NoteItem>> {
         let sql = if include_deleted {
-            "SELECT * FROM note_items ORDER BY op_top DESC, id DESC".to_string()
+            format!("SELECT {NOTE_COLS} FROM note_items ORDER BY op_top DESC, id DESC")
         } else {
-            "SELECT * FROM note_items WHERE op_delete=0 ORDER BY op_top DESC, id DESC".to_string()
+            format!("SELECT {NOTE_COLS} FROM note_items WHERE op_delete=0 ORDER BY op_top DESC, id DESC")
         };
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map([], map_note)?;
@@ -303,7 +431,11 @@ impl Database {
 
     pub fn get_note(&self, id: i64) -> Result<Option<NoteItem>> {
         self.conn
-            .query_row("SELECT * FROM note_items WHERE id=?1", [id], map_note)
+            .query_row(
+                &format!("SELECT {NOTE_COLS} FROM note_items WHERE id=?1"),
+                [id],
+                map_note,
+            )
             .optional()
             .map_err(Into::into)
     }
@@ -338,9 +470,9 @@ impl Database {
     // ---- Trades ----
 
     pub fn list_trades(&self, stock_id: i64) -> Result<Vec<StockTrade>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT * FROM stock_trades WHERE stock_id=?1 ORDER BY id DESC")?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {TRADE_COLS} FROM stock_trades WHERE stock_id=?1 ORDER BY id DESC"
+        ))?;
         let rows = stmt.query_map([stock_id], map_trade)?;
         let mut out = Vec::new();
         for r in rows {
@@ -417,9 +549,9 @@ impl Database {
     // ---- Note assets ----
 
     pub fn list_note_assets(&self, note_id: i64) -> Result<Vec<NoteAsset>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT * FROM note_assets WHERE note_id=?1 ORDER BY id")?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {ASSET_COLS} FROM note_assets WHERE note_id=?1 ORDER BY id"
+        ))?;
         let rows = stmt.query_map([note_id], |r| {
             Ok(NoteAsset {
                 id: r.get(0)?,
@@ -476,6 +608,15 @@ pub const NEAR_BUY: i64 = 1 << 0;
 pub const NEAR_SELL: i64 = 1 << 1;
 pub const TARGET_BUY: i64 = 1 << 2;
 pub const TARGET_SELL: i64 = 1 << 3;
+
+// Canonical column order for positional row mappers. An upgraded legacy DB
+// (e.g. v8 -> v14) APPENDS new columns like `alias` at the end, so `SELECT *`
+// would silently shift every positional index. Explicit lists keep the mapping
+// stable regardless of physical column order.
+const STOCK_COLS: &str = "id,created_at,update_at,market_type,name,code,alias,current_price,pe_ratio_ttm,total_market_cap,pb_ratio,dividend_ratio,op_top,op_collect,op_delete,op_buy,p_price_buy,p_price_sale,p_price_remark,p_market_cap_buy,p_market_cap_sale,p_market_remark,p_pe_ttm_buy,p_pe_ttm_sale,p_pe_ttm_remark,r_all_remark,r_event_remark,r_buy_price,r_hold_shares,r_note,r_hold_status,c_meet_update_at,c_near_update_at,c_price_condition,c_market_cap_condition,c_pe_ttm_condition";
+const NOTE_COLS: &str = "id,created_at,update_at,title,content,op_top,op_collect,op_delete";
+const TRADE_COLS: &str = "id,created_at,update_at,stock_id,trade_type,price,shares,remark,trade_date,close_date,open_price,open_shares,close_price,close_shares,plan_buy_price,plan_sale_price";
+const ASSET_COLS: &str = "id,created_at,update_at,note_id,name,buy_amount,sell_amount";
 
 // ---- row mappers ----
 
@@ -625,3 +766,201 @@ CREATE INDEX IF NOT EXISTS idx_stock_items_code ON stock_items(code);
 CREATE INDEX IF NOT EXISTS idx_stock_trades_stock_id ON stock_trades(stock_id);
 CREATE INDEX IF NOT EXISTS idx_note_assets_note_id ON note_assets(note_id);
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_stock(code: &str) -> StockItem {
+        let now = now_str();
+        StockItem {
+            code: code.to_string(),
+            name: format!("测试{code}"),
+            market_type: "A".to_string(),
+            created_at: now.clone(),
+            update_at: now.clone(),
+            c_meet_update_at: now.clone(),
+            c_near_update_at: now,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn schema_is_idempotent_and_seeds_missing_tables() {
+        let mut db = Database::open_in_memory().unwrap();
+        db.ensure_schema().unwrap();
+        // Running again must not fail (P0 fix: previously gated on user_version==0).
+        db.ensure_schema().unwrap();
+        let tables: i64 = db
+            .connection()
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(tables >= 9, "expected all 9 tables, got {tables}");
+        let v: i32 = db
+            .connection()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 14);
+    }
+
+    #[test]
+    fn insert_find_list_stock_roundtrip() {
+        let db = Database::open_in_memory().unwrap();
+        db.ensure_schema().unwrap();
+        let s = sample_stock("600001");
+        let id = db.insert_stock(&s).unwrap();
+        assert!(id > 0);
+        assert_eq!(db.find_stock_by_code("600001").unwrap().unwrap().id, id);
+        assert_eq!(db.list_stocks(false).unwrap().len(), 1);
+        assert!(db.get_stock(id).unwrap().is_some());
+        assert!(db.get_stock(999).unwrap().is_none());
+    }
+
+    #[test]
+    fn datetime_text_is_parsed_not_zeroed() {
+        // P0 fix: Drift DATETIME text must parse to a real epoch, not 1970.
+        let mut db = Database::open_in_memory().unwrap();
+        db.ensure_schema().unwrap();
+        let s = sample_stock("600002");
+        let id = db.insert_stock(&s).unwrap();
+        db.connection()
+            .execute(
+                "UPDATE stock_items SET created_at=?1 WHERE id=?2",
+                rusqlite::params!["2023-11-15 06:13:20.000", id],
+            )
+            .unwrap();
+        let got = db.get_stock(id).unwrap().unwrap();
+        // DATETIME text must parse to a real wall-clock string, not 1970.
+        assert!(
+            got.created_at.starts_with("2023-11-15"),
+            "got {}",
+            got.created_at
+        );
+        assert!(!got.created_at.starts_with("1970"));
+    }
+
+    #[test]
+    fn apply_prices_in_tx_is_atomic() {
+        let mut db = Database::open_in_memory().unwrap();
+        db.ensure_schema().unwrap();
+        let mut s = sample_stock("600003");
+        s.current_price = Some("10.00".into());
+        s.p_price_buy = Some("11.00".into());
+        // Starting condition reflects the old price: buy target met (4).
+        s.c_price_condition = 4;
+        let id = db.insert_stock(&s).unwrap();
+        let changed = db
+            .apply_prices_in_tx(&[(id, "12.00".into())], 0.03)
+            .unwrap();
+        assert_eq!(changed, 1);
+        let got = db.get_stock(id).unwrap().unwrap();
+        assert_eq!(got.current_price.as_deref(), Some("12.00"));
+        assert_eq!(got.c_price_condition, 0);
+        // A batch containing a missing id must roll back the whole batch.
+        let res = db.apply_prices_in_tx(&[(id, "13.00".into()), (99999, "99.00".into())], 0.03);
+        assert!(res.is_err());
+        assert_eq!(
+            db.get_stock(id).unwrap().unwrap().current_price.as_deref(),
+            Some("12.00"),
+            "failed batch must not leave a partial write"
+        );
+    }
+
+    #[test]
+    fn notes_and_trades_roundtrip() {
+        let db = Database::open_in_memory().unwrap();
+        db.ensure_schema().unwrap();
+        let nid = db
+            .add_note("复盘", "{\"ops\":[{\"insert\":\"x\\n\"}]}")
+            .unwrap();
+        assert!(nid > 0);
+        assert_eq!(db.list_notes(false).unwrap().len(), 1);
+        let sid = db.insert_stock(&sample_stock("600004")).unwrap();
+        let t = StockTrade {
+            stock_id: sid,
+            price: Some("10.00".into()),
+            shares: Some("100".into()),
+            created_at: now_str(),
+            update_at: now_str(),
+            ..Default::default()
+        };
+        let tid = db.add_trade(&t).unwrap();
+        assert!(tid > 0);
+        assert_eq!(db.list_trades(sid).unwrap().len(), 1);
+        db.remove_note(nid).unwrap();
+        assert!(db.get_note(nid).unwrap().is_none());
+    }
+
+    #[test]
+    fn calc_point_and_condition_match_dart() {
+        assert!((calc_point(Some("11.0"), Some("10.0")).unwrap() - 0.1).abs() < 1e-9);
+        assert!(calc_point(None, Some("10.0")).is_none());
+        // buy>=0 -> targetBuy(4); buy in [-near,0) -> nearBuy(1)
+        assert_eq!(condition_one(Some(0.1), None, 0.03), 4);
+        assert_eq!(condition_one(Some(-0.01), None, 0.03), 1);
+        assert_eq!(condition_one(Some(-0.05), None, 0.03), 0);
+        // sell<=0 -> targetSell(8); sell in (0,near] -> nearSell(2)
+        assert_eq!(condition_one(None, Some(-0.1), 0.03), 8);
+        assert_eq!(condition_one(None, Some(0.01), 0.03), 2);
+        assert_eq!(condition_one(None, Some(0.05), 0.03), 0);
+    }
+}
+
+#[cfg(test)]
+mod compat_tests {
+    use super::*;
+
+    /// Simulate a real stocknotes_*.db: old v8 shape (no alias column, no
+    /// note_assets table), DATETIME text dates, TEXT numeric fields.
+    #[test]
+    fn opens_legacy_v8_db_and_upgrades_non_destructively() {
+        let mut db = Database::open_in_memory().unwrap();
+        db.connection().execute_batch(
+            "PRAGMA user_version=8;
+             CREATE TABLE stock_items (
+               id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+               created_at INTEGER NOT NULL, update_at INTEGER NOT NULL,
+               market_type TEXT NOT NULL, name TEXT NOT NULL, code TEXT NOT NULL,
+               current_price TEXT, pe_ratio_ttm TEXT, total_market_cap TEXT, pb_ratio TEXT,
+               dividend_ratio TEXT,
+               op_top INTEGER NOT NULL DEFAULT 0, op_collect INTEGER NOT NULL DEFAULT 0,
+               op_delete INTEGER NOT NULL DEFAULT 0, op_buy INTEGER NOT NULL DEFAULT 0,
+               p_price_buy TEXT, p_price_sale TEXT, p_price_remark TEXT,
+               p_market_cap_buy TEXT, p_market_cap_sale TEXT, p_market_remark TEXT,
+               p_pe_ttm_buy TEXT, p_pe_ttm_sale TEXT, p_pe_ttm_remark TEXT,
+               r_all_remark TEXT, r_event_remark TEXT, r_buy_price TEXT,
+               r_hold_shares TEXT, r_note TEXT, r_hold_status INTEGER NOT NULL DEFAULT 0,
+               c_meet_update_at INTEGER NOT NULL, c_near_update_at INTEGER NOT NULL,
+               c_price_condition INTEGER NOT NULL DEFAULT 0,
+               c_market_cap_condition INTEGER NOT NULL DEFAULT 0,
+               c_pe_ttm_condition INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO stock_items (id,created_at,update_at,market_type,name,code,current_price,
+               p_price_buy,c_meet_update_at,c_near_update_at)
+               VALUES (1,'2023-11-15 06:13:20.000','2023-11-15 06:13:20.000','A','红日药业','300026','3.22','3.00',0,0);",
+        ).unwrap();
+        // Open path is the real-world flow; here reuse the same in-memory conn.
+        db.ensure_schema().unwrap();
+        let v: i32 = db
+            .connection()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 14, "legacy v8 must be upgraded to v14");
+        // Old row survived, alias column added, TEXT price preserved verbatim.
+        let s = db.get_stock(1).unwrap().unwrap();
+        assert_eq!(s.code, "300026");
+        assert_eq!(s.current_price.as_deref(), Some("3.22"));
+        assert!(
+            s.created_at.starts_with("2023-11-15"),
+            "got {}",
+            s.created_at
+        );
+        let alias_exists = db.has_column("stock_items", "alias").unwrap();
+        assert!(alias_exists);
+        let assets_exists = db.has_column("note_assets", "close_date").unwrap();
+        assert!(assets_exists);
+    }
+}
