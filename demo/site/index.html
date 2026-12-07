@@ -406,7 +406,17 @@ async function loadTailpick(){
   const hhmm=String(d.updated||'').slice(11,16);
   const after1430=hhmm>='14:30';
   if(!isToday || !after1430){
-    tpReset('等待 14:30 发布 / 今日信号未生成（当前文件 '+tpVal(d.date)+' '+tpVal(d.updated)+'）');
+    // Say precisely which of the two cases we are in; the old message printed
+    // the date twice ("2026-12-07 2026-12-07 09:58") and told people to wait
+    // for 14:30 even after 14:30 had passed.
+    const stamp=tpVal(d.updated);
+    if(!isToday){
+      tpReset('当前文件是 '+stamp+' 的旧数据，今日 14:30 后自动更新');
+    }else if(now.getHours()*60+now.getMinutes()<14*60+30){
+      tpReset('今日 14:30 发布，届时自动刷新（当前文件 '+stamp+'）');
+    }else{
+      tpReset('今日信号未发布（最近一次 '+stamp+'），可能是发布被数据新鲜度闸门拦下，请看下方说明');
+    }
     return;
   }
   st.textContent='已加载';

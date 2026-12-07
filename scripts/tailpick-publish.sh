@@ -46,7 +46,36 @@ fi
 
 # 1) 跑分析，产出 JSON（信号落到本地 DB，供 tailpick-show/tailpick-fill 统计）
 cd "$ROOT"
-cargo run -q -p stocknote-cli -- tailpick --db "$DB" --out /tmp/tailpick.json --force
+# The live index/breadth feeds are the only rate-limited calls. A single 429 at
+# 14:30 used to mark the whole run stale and block publishing for the day, so
+# retry once before giving up.
+run_analysis() {
+  cargo run -q -p stocknote-cli -- tailpick --db "$DB" --out /tmp/tailpick.json --force
+}
+run_analysis
+is_stale() {
+  python3 - <<'STALECHK'
+import json
+try:
+    print('1' if json.load(open('/tmp/tailpick.json')).get('stale') else '0')
+except Exception:
+    print('1')
+STALECHK
+}
+if [ "$(is_stale)" = "1" ]; then
+  echo "NOTE: 首次拉取实时数据失败，3 秒后重试一次"
+  cp /tmp/tailpick.json /tmp/tailpick.first.json
+  sleep 3
+  run_analysis || true
+  # Keep whichever attempt is fresher: a retry that comes back worse (throttled
+  # sectors, 0 picks) must not replace a usable first pass.
+  if [ "$(is_stale)" = "1" ]; then
+    if [ -s /tmp/tailpick.first.json ]; then
+      cp /tmp/tailpick.first.json /tmp/tailpick.json
+      echo "NOTE: 重试结果更差，回退到首次结果"
+    fi
+  fi
+fi
 python3 -m json.tool /tmp/tailpick.json >/dev/null || { echo "ERROR: generated JSON invalid"; exit 1; }
 
 # P0-3: freshness gate. A rate-limited run still produces *valid* JSON with

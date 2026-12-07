@@ -251,6 +251,9 @@ pub fn http_get(url: &str) -> Result<String, String> {
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
+    if out.stdout.is_empty() {
+        return Err(format!("curl empty body: {url}"));
+    }
     String::from_utf8(out.stdout).map_err(|e| format!("curl non-utf8: {e}"))
 }
 
@@ -258,10 +261,25 @@ pub fn http_get(url: &str) -> Result<String, String> {
 pub fn fetch_json(name: &str) -> Result<serde_json::Value, String> {
     let primary = format!("{SIGNAL_BASE}{name}.json");
     let fallback = format!("{GITHUB_RAW_BASE}{name}.json");
-    let text = http_get(&primary)
-        .or_else(|_| http_get(&fallback))
-        .map_err(|e| format!("fetch {name}: {e}"))?;
-    serde_json::from_str(&text).map_err(|e| format!("parse {name}: {e}"))
+    // The CDN occasionally answers 200 with an empty body; an empty body used
+    // to short-circuit the fallback and mark the whole run stale, which blocked
+    // publishing. Retry once, then try the other mirror.
+    let mut last = String::new();
+    for attempt in 0..2 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+        }
+        for url in [&primary, &fallback] {
+            match http_get(url) {
+                Ok(t) if !t.trim().is_empty() => {
+                    return serde_json::from_str(&t).map_err(|e| format!("parse {name}: {e}"))
+                }
+                Ok(_) => last = format!("empty body from {url}"),
+                Err(e) => last = e,
+            }
+        }
+    }
+    Err(format!("fetch {name}: {last}"))
 }
 
 /// Parse Tencent qfqday array: [date, open, close, high, low, volume].
