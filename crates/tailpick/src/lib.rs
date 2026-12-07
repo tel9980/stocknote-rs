@@ -47,6 +47,31 @@ pub fn is_tradable_board(code: &str) -> bool {
         || c.starts_with("920"))
 }
 
+/// ST / delisting filter.
+///
+/// ST and *ST names carry a 5% price limit, are usually loss-making, and are
+/// frequently suspended mid-signal; names ending in 退 are in the delisting
+/// window where a position can be trapped. Neither fits a strategy that exits
+/// the next day.
+pub fn is_tradable_name(name: &str) -> bool {
+    let n = name.trim();
+    if n.is_empty() {
+        // Unknown name: let the code-level filters decide rather than dropping
+        // a valid main-board pick just because the feed degraded.
+        return true;
+    }
+    let upper = n.to_uppercase();
+    if upper.contains("ST") || upper.starts_with("PT") {
+        return false;
+    }
+    !(n.contains('退') || n.contains("退市"))
+}
+
+/// Combined gate used by picks, backtest and candidate collection.
+pub fn is_tradable(code: &str, name: &str) -> bool {
+    is_tradable_board(code) && is_tradable_name(name)
+}
+
 /// Gate indices we actually care about: 科创50 and 北证50 are excluded because
 /// we never hold those names, and letting them close the gate would stop us
 /// trading a main board that is perfectly fine.
@@ -415,7 +440,7 @@ pub fn pick_stocks(
         };
         let mut rows: Vec<(stocknote_review::Row, String)> = Vec::new();
         for (code, name) in members {
-            if !is_tradable_board(code) {
+            if !is_tradable(code, name) {
                 continue;
             }
             let Some(bars) = klines.get(code) else {
@@ -833,8 +858,10 @@ pub fn run_backtest(codes: &[String], from: &str, to: &str) -> BacktestResult {
     let mut tags: Vec<Vec<String>> = Vec::new();
     let mut skipped_unfillable = 0usize;
 
+    let bt_names = fetch_names_map();
     for code in codes {
-        if !is_tradable_board(code) {
+        let nm = bt_names.get(code).map(String::as_str).unwrap_or("");
+        if !is_tradable(code, nm) {
             continue;
         }
         let Some(bars) = fetch_stock_bars(code) else {
@@ -1201,6 +1228,8 @@ pub fn run_analysis_on(extra: Option<AnalysisExtras>, date: &str) -> TailpickOut
                 }
             }
         }
+        // Drop STAR/BSE/ST/delisting names before they occupy a candidate slot.
+        cand.retain(|(c, n)| is_tradable(c, n));
         // limit-up members first
         cand.sort_by_key(|(c, _)| !limitup_codes.contains(c));
         cand.truncate(20); // P1-8: wider candidate pool
@@ -1392,6 +1421,27 @@ mod tests {
         // Bare names still work.
         let (p2, _) = signal_urls("stats");
         assert!(p2.ends_with("/stats.json"), "{p2}");
+    }
+
+    #[test]
+    fn name_filter_excludes_st_and_delisting() {
+        // ST / *ST carry a 5% limit and are routinely suspended.
+        for n in ["ST长虹", "*ST海核", "S*ST前锋", "ST 中安"] {
+            assert!(!is_tradable_name(n), "{n} should be excluded");
+        }
+        // Delisting window.
+        for n in ["退市中新", "海润退", "长动退"] {
+            assert!(!is_tradable_name(n), "{n} should be excluded");
+        }
+        // Normal names stay.
+        for n in ["泸州老窖", "长虹美菱", "三棵树"] {
+            assert!(is_tradable_name(n), "{n} should be tradable");
+        }
+        // Unknown name is not dropped by itself; the code filter still applies.
+        assert!(is_tradable_name(""));
+        assert!(!is_tradable("688981", "中芯国际"));
+        assert!(!is_tradable("600000", "*ST浦发"));
+        assert!(is_tradable("600000", "浦发银行"));
     }
 
     #[test]
