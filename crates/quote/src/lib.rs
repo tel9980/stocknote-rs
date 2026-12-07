@@ -234,6 +234,14 @@ pub fn fetch_quotes(codes: &[String]) -> Result<Vec<Quote>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Mutex, MutexGuard};
+
+    /// The cache and STOCKNOTE_CURL are process-global, so the two tests that
+    /// touch them must not run concurrently or they clobber each other.
+    fn serial() -> MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     #[test]
     fn test_format_stock_code() {
@@ -301,6 +309,7 @@ mod tests {
     /// miss path runs without touching the network.
     #[test]
     fn a_cache_miss_does_not_deadlock_on_the_write_side() {
+        let _guard = serial();
         clear_cache();
         std::env::set_var("STOCKNOTE_CURL", "/bin/true");
         let codes = vec!["600000".to_string()];
@@ -308,10 +317,14 @@ mod tests {
         std::env::remove_var("STOCKNOTE_CURL");
         let q = got.expect("an empty body parses to zero quotes");
         assert!(q.is_empty());
+        // Leave the cache as we found it: the miss path writes an empty entry,
+        // which would otherwise leak into whichever test runs next.
+        clear_cache();
     }
 
     #[test]
     fn cache_returns_same_quotes_without_network() {
+        let _guard = serial();
         clear_cache();
         let codes = vec!["600000".to_string()];
         let mut parts = vec![""; 60];

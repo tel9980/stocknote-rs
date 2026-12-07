@@ -52,6 +52,7 @@ fn usage() {
     );
     eprintln!("  stocknote tailpick-resume               resume publishing");
     eprintln!("  stocknote tailpick-heat [--universe=N | --codes=A,B] [--lookback=20] [--hold=5] [--out=FILE]  which strategy family has been working lately");
+    eprintln!("  stocknote tailpick-regime [--universe=N | --codes=A,B] [--from=] [--to=] [--hold=5] [--lookback=20]  does following the heat beat taking everything");
     eprintln!(
         "  stocknote tailpick-backtest --codes=600000,000001 --from=YYYY-MM-DD --to=YYYY-MM-DD"
     );
@@ -723,6 +724,40 @@ fn run_with_args(args: Vec<String>) -> R {
             } else {
                 println!("already running (no {} present)", path.display());
             }
+        }
+        "tailpick-regime" => {
+            // The page calls the heat strip context, not a forecast. This is
+            // how that claim gets tested: walk forward, trade only the family
+            // that was ahead in the trailing window, and compare.
+            let codes = sample_codes(&rest, 150);
+            if codes.is_empty() {
+                return Err("tailpick-regime needs --codes=A,B or --universe=N".into());
+            }
+            let arg = |name: &str| -> Option<String> {
+                rest.iter()
+                    .find_map(|a| a.strip_prefix(&format!("{name}=")).map(str::to_string))
+            };
+            let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+            let from = arg("--from").unwrap_or_else(|| "2026-01-01".to_string());
+            let to = arg("--to").unwrap_or(today);
+            let hold: usize = arg("--hold").and_then(|v| v.parse().ok()).unwrap_or(5);
+            let lookback: usize = arg("--lookback").and_then(|v| v.parse().ok()).unwrap_or(20);
+            println!(
+                "regime backtest: {} code(s) {}..{} hold={} lookback={}",
+                codes.len(),
+                from,
+                to,
+                hold,
+                lookback
+            );
+            let rows = stocknote_tailpick::run_regime_backtest(&codes, &from, &to, hold, lookback);
+            for r in &rows {
+                println!(
+                    "  {:<34} trades={:<5} win={:>5.1}%  avg={:+.3}%",
+                    r.label, r.trades, r.win_rate, r.avg_return
+                );
+            }
+            println!("VERDICT: {}", stocknote_tailpick::regime_verdict(&rows));
         }
         "tailpick-heat" => {
             // Momentum and mean reversion take turns; neither pays in both

@@ -158,6 +158,10 @@ check(
   check('heat strip refuses to pose as a forecast', /不代表接下来还是它/.test(html));
   check('heat strip is cleared on reset', /tp-heat'\)\.style\.display='none'/.test(html));
 
+check(
+  'heat strip says it was tested and failed as a filter',
+  /已回测验证/.test(html) && /别当过滤器/.test(html)
+);
 console.log(failed ? `\n❌ page smoke FAILED (${failed})` : '\n✅ page smoke PASSED');
   process.exit(failed ? 1 : 0);
 })();

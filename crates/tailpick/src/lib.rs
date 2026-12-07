@@ -9,12 +9,14 @@ mod backtest;
 pub mod blacklist;
 mod kline;
 mod net;
+mod regime;
 mod tags;
 
 pub use backtest::*;
 pub use blacklist::{BlackEntry, Blacklist};
 pub use kline::*;
 pub use net::*;
+pub use regime::*;
 pub use tags::*;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

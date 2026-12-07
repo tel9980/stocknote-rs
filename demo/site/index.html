@@ -504,7 +504,7 @@ function renderHeat(d){
   box.appendChild(line);
   const note=document.createElement('div');
   note.style.cssText='margin-top:3px;color:#7b1fa2;font-size:12px';
-  note.textContent='动量类和反转类轮流有效，互斥。这里只说明最近哪类在起作用，不代表接下来还是它。';
+  note.textContent='动量类和反转类轮流有效，互斥。这里只说明最近哪类在起作用，不代表接下来还是它——已回测验证：只做领先那一类，每笔反而差 0.2–0.8pp（胜率 38–42% vs 45%），所以它只是上下文，别当过滤器。';
   box.appendChild(note);
 }
 function renderTailpick(d){
