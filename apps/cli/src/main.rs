@@ -45,6 +45,7 @@ fn usage() {
     eprintln!("  stocknote tailpick-settle [--db PATH]  auto-record next-day result for every past signal");
     eprintln!("  stocknote tailpick-blacklist [--days N] [--out FILE]  fundamental landmines: loss warnings + lock-up expiries");
     eprintln!("  stocknote backup [--db PATH] [--out FILE]  consistent snapshot (VACUUM INTO); keeps the last 7 by default");
+    eprintln!("  stocknote tailpick-tags [--universe=N | --codes=A,B] [--from=] [--to=] [--hold=1,3,5] [--split]  backtest the pipeline's quant tags; --split halves the window");
     eprintln!(
         "  stocknote tailpick-backtest --codes=600000,000001 --from=YYYY-MM-DD --to=YYYY-MM-DD"
     );
@@ -547,6 +548,94 @@ fn run_with_args(args: Vec<String>) -> R {
                     t.sell_price,
                     stocknote_tailpick::net_return_pct(t.buy_price, t.sell_price)
                 );
+            }
+        }
+        "tailpick-tags" => {
+            // Same walk-forward as the picker, but over the pipeline's tags and
+            // across several holding periods — the question is whether the
+            // signal is real and the horizon is wrong.
+            let codes: Vec<String> =
+                if let Some(list) = rest.iter().find_map(|a| a.strip_prefix("--codes=")) {
+                    list.split(',')
+                        .filter(|x| !x.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                } else {
+                    let n: usize = rest
+                        .iter()
+                        .find_map(|a| a.strip_prefix("--universe="))
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(150);
+                    let mut all: Vec<String> = stocknote_tailpick::names_map_cached()
+                        .into_keys()
+                        .filter(|c| stocknote_tailpick::is_tradable_board(c))
+                        .collect();
+                    all.sort();
+                    all.truncate(n);
+                    all
+                };
+            if codes.is_empty() {
+                return Err("tailpick-tags needs --codes=A,B or --universe=N".into());
+            }
+            let from = rest
+                .iter()
+                .find_map(|a| a.strip_prefix("--from="))
+                .unwrap_or("2000-01-01");
+            let to = rest
+                .iter()
+                .find_map(|a| a.strip_prefix("--to="))
+                .unwrap_or("2100-12-31");
+            let holds: Vec<usize> = rest
+                .iter()
+                .find_map(|a| a.strip_prefix("--hold="))
+                .map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect())
+                .unwrap_or_else(|| vec![1, 3, 5, 10]);
+
+            println!(
+                "TAG-BACKTEST codes={} from={} to={} holds={:?}",
+                codes.len(),
+                from,
+                to,
+                holds
+            );
+            println!(
+                "  不可回测（日线里没有这些数据）：{}",
+                stocknote_tailpick::UNTESTABLE_TAGS.join("、")
+            );
+            for hold in holds.iter().copied() {
+                let rows = stocknote_tailpick::tag_backtest(&codes, from, to, hold);
+                let base = rows.first().map(|r| r.baseline_avg).unwrap_or(0.0);
+                println!("  hold={hold} 天  基线 {base:+.3}%/笔");
+                for r in &rows {
+                    println!(
+                        "    {:<10} trades={:<6} win={:>5.1}%  avg={:>+7.3}%  edge={:>+7.3}pp",
+                        r.tag, r.trades, r.win_rate, r.avg_return, r.edge_vs_baseline
+                    );
+                }
+            }
+            let last = holds.last().copied().unwrap_or(1);
+            let rows = stocknote_tailpick::tag_backtest(&codes, from, to, last);
+            println!("  {}", stocknote_tailpick::tag_verdict(&rows));
+
+            if rest.iter().any(|a| a == "--split") {
+                // A full-period average can be carried entirely by one regime.
+                // Halving the window is the cheapest way to find out.
+                for hold in holds.iter().copied() {
+                    let parts = stocknote_tailpick::tag_split(&codes, from, to, hold);
+                    if parts.is_empty() {
+                        println!("  hold={hold} 天  分半样本不足，跳过");
+                        continue;
+                    }
+                    println!("  hold={hold} 天  分半检验");
+                    for p in &parts {
+                        let flag = if p.flips { "翻转" } else { "一致" };
+                        println!(
+                            "    {:<10} 前半 {:>+7.3}% ({:<5}) 后半 {:>+7.3}% ({:<5})  {flag}",
+                            p.tag, p.avg_first, p.trades_first, p.avg_second, p.trades_second
+                        );
+                    }
+                    println!("    {}", stocknote_tailpick::split_verdict(&parts));
+                }
             }
         }
         "tailpick-fill" => {
