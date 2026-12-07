@@ -151,6 +151,19 @@ pub fn parse_quotes_gbk(bytes: &[u8]) -> Vec<Quote> {
     parse_quotes(&decode_gbk(bytes))
 }
 
+/// Resolve a usable curl binary: PATH first, then the in-repo shim so the
+/// container's missing /usr/bin/curl does not break quote fetching.
+pub fn curl_bin() -> String {
+    for c in ["curl", "/workspace/stocknote-rs/scripts/curl"] {
+        if let Ok(out) = std::process::Command::new(c).arg("--version").output() {
+            if out.status.success() {
+                return c.to_string();
+            }
+        }
+    }
+    "curl".into()
+}
+
 /// Fetch live quotes from qt.gtimg.cn. Uses the `curl` subprocess as the HTTP
 /// transport (like the signal crate) so the workspace stays dependency-free;
 /// the bytes are captured raw and decoded from GBK before parsing.
@@ -168,7 +181,8 @@ pub fn fetch_quotes(codes: &[String]) -> Result<Vec<Quote>, String> {
         }
     }
     let url = build_stock_url(codes);
-    let output = std::process::Command::new("curl")
+    let bin = crate::curl_bin();
+    let output = std::process::Command::new(&bin)
         .args(["-fsSL", "--max-time", "20"])
         .arg(&url)
         .output()

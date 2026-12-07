@@ -62,14 +62,20 @@ stocknote tailpick-fill 1 buy 23.50 --shares 100 --date 2026-12-07 --db /tmp/tai
 stocknote tailpick-fill 1 sell 24.20 --shares 100 --date 2026-12-08 --db /tmp/tailpick.db
 # 次日卖出后看盈亏；--period=month|year|all 做月末/年终统计
 stocknote tailpick-show --db /tmp/tailpick.db --period=month
+# 回测同一份策略：按历史日线逐日滚动，次日收盘卖出（含费）
+stocknote tailpick-backtest --codes=600000,000001 --from=2026-01-01 --to=2026-12-31
+# 补跑历史某天（14:30 任务失败后用）
+stocknote tailpick --db /tmp/tailpick.db --date 2026-12-07 --out /tmp/tailpick.json --force
 ```
 
-- 盈亏口径：**净收益 = (卖出/买入 - 1 - 双边万2.5佣金 - 卖出千1印花税) × 100%**；月末/年终按**卖出平仓日**归期。页面上统计直接来自本地 DB 的真实成交，不再写死为 0。
+- 盈亏口径：**净收益 = (卖出/买入 - 1 - 双边万2.5佣金 - 卖出千1印花税) × 100%**；月末/年终按**卖出平仓日**归期。页面上统计直接来自本地 DB 的真实成交，不再写死为 0。`tailpick-show` 对未平仓信号用腾讯实时现价算浮盈，触及 -4% 止损价打 `STOP` 标记。
 - `tailpick-show` 会列出 `DUE SELL`：已买入但买入日早于今天、还没记卖出的信号（隔日超短提醒）。
-- 闸门：主要指数任一 ≤ -2%，或全市场下跌占比 > 80%（宽度用东财实时 up/down，失败退回快照）→ 当日不交易。板块得分 = 涨幅×2 + 主力净流入(亿)×0.5 + 涨停数×3 + 近5日连续性×2；个股叠加涨停基因/低吸 RSI/量比加成，评分复用被 golden gate 逐字节验证的 `review::analyze`。
+- 闸门：主要指数任一 ≤ -2%，或全市场下跌占比 > 80%（宽度用东财全 A 单次 clist 计数，沪深北不重复；失败退回快照）→ 当日不交易。闸门 JSON 标 `index_source`/`breadth_source`（live/snapshot），任一项是快照则 `stale=true`，页面显示「非实时数据」。板块得分 = 涨幅×2 + 主力净流入(亿)×0.5 + 涨停数×3 + 近5日连续性×2；个股叠加涨停基因/低吸 RSI/量比加成，评分复用被 golden gate 逐字节验证的 `review::analyze`；**空 signals（仅靠 bonus 加分）不入选**，买入/证伪条件按实际命中策略生成。
+- 成交纪律：每个信号带 -4% 止损价和 1 万元单位建议股数（整百股）；候选池放宽到 20 只、每板块最多 2 只且分差 >5 才取第二只、按代码全局去重；K 线并发抓取（4 线程，零依赖 `thread::scope`）。
 - 东财限流/休市：板块接口失败时用本地 `boards.json` + 涨停池兜底，并在 JSON 标 `degraded=true`（页面显示「数据源降级」）；`scripts/tailpick-publish.sh` 用腾讯实时行情时间戳判断交易日，非交易日静默跳过。
 - 网络工具：`scripts/curl` 是仓库内置的最小 curl（系统无 curl、`/tmp` 会被清理），无需外部依赖。
-- 一键发布：`scripts/tailpick-publish.sh`（跑分析 + 把含真实统计/待卖提醒的 `tailpick.json` 推到 signal-data）。
+- 一键发布：`scripts/tailpick-publish.sh`（跑分析 + 把含真实统计/待卖提醒的 `tailpick.json` 推到 signal-data；flock 防并发、`json.tool` 校验、推送失败非零退出）。
+- 页面新鲜度：fp.1211.cc.cd「尾盘选股」只在 JSON 日期=今天且 `updated≥14:30` 时展示为今日信号，否则提示「等待 14:30 发布」，不把旧文件当今日结果。
 
 ## 本地 Web 界面
 

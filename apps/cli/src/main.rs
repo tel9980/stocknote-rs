@@ -30,11 +30,14 @@ fn usage() {
         "  stocknote signal-show <file> [--dir PATH] [--limit N]  pretty-print a cached JSON"
     );
     eprintln!("TAILPICK (尾盘选股 · 14:30 信号 + 次日卖出):");
-    eprintln!("  stocknote tailpick [--db PATH] [--out FILE] [--force]  run 14:30 analysis & save signals");
+    eprintln!("  stocknote tailpick [--db PATH] [--out FILE] [--force] [--date YYYY-MM-DD]  run 14:30 analysis");
     eprintln!(
         "  stocknote tailpick-fill <signal_id> <buy|sell> <price> [--shares N] [--date YYYY-MM-DD]"
     );
     eprintln!("  stocknote tailpick-show [--db PATH] [--period month|year|all]  signals, fills & PnL stats");
+    eprintln!(
+        "  stocknote tailpick-backtest --codes=600000,000001 --from=YYYY-MM-DD --to=YYYY-MM-DD"
+    );
 }
 
 fn db_path(mut args: impl Iterator<Item = String>) -> (PathBuf, Vec<String>) {
@@ -289,19 +292,24 @@ fn run_with_args(args: Vec<String>) -> R {
             }
         }
         "tailpick" => {
-            use stocknote_tailpick::{run_analysis_with, ClosedTrade, PendingSell};
+            use stocknote_tailpick::{ClosedTrade, PendingSell};
             let out_path: Option<PathBuf> = tail
                 .iter()
                 .skip_while(|a| *a != "--out")
                 .nth(1)
                 .map(PathBuf::from);
             let force = tail.iter().any(|a| a == "--force");
+            let run_date = tail
+                .iter()
+                .find_map(|a| a.strip_prefix("--date="))
+                .map(str::to_string)
+                .unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%d").to_string());
             // P0-1/2: pre-read DB so published JSON carries real stats, signal ids
             // and pending-sell reminders; analysis itself stays DB-independent.
             let db = Database::open(&path)?;
             db.ensure_schema()?;
             let all_signals = db.list_tailpick_signals()?;
-            let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+            let today = run_date.clone();
             let mut ids: Vec<(i64, String)> = Vec::new();
             let mut trades: Vec<ClosedTrade> = Vec::new();
             let mut pending: Vec<PendingSell> = Vec::new();
@@ -340,7 +348,8 @@ fn run_with_args(args: Vec<String>) -> R {
                     }
                 }
             }
-            let result = run_analysis_with(Some((ids, trades, pending)));
+            let result =
+                stocknote_tailpick::run_analysis_on(Some((ids, trades, pending)), &run_date);
             if !force {
                 let existing = db.list_tailpick_signals()?;
                 if existing.iter().any(|r| r.1 == result.date) {
@@ -363,6 +372,8 @@ fn run_with_args(args: Vec<String>) -> R {
                         &p.buy_conditions,
                         &p.falsify,
                         true,
+                        p.stop_loss,
+                        p.suggested_shares,
                     )?;
                 }
             }
@@ -380,6 +391,40 @@ fn run_with_args(args: Vec<String>) -> R {
                 result.sectors.len(),
                 result.picks.len()
             );
+        }
+        "tailpick-backtest" => {
+            let codes = rest
+                .iter()
+                .find_map(|a| a.strip_prefix("--codes="))
+                .map(|s| {
+                    s.split(',')
+                        .filter(|x| !x.is_empty())
+                        .map(str::to_string)
+                        .collect::<Vec<_>>()
+                })
+                .ok_or("tailpick-backtest requires --codes=600000,000001")?;
+            let from = rest
+                .iter()
+                .find_map(|a| a.strip_prefix("--from="))
+                .unwrap_or("2000-01-01");
+            let to = rest
+                .iter()
+                .find_map(|a| a.strip_prefix("--to="))
+                .unwrap_or("2100-12-31");
+            let res = stocknote_tailpick::run_backtest(&codes, from, to);
+            println!("BACKTEST codes={} from={} to={} trades={} wins={} losses={} win_rate={:.1}% profit_factor={:.2} avg_return={:+.2}% max_drawdown={:.2}%",
+                res.codes.join(","), res.from, res.to, res.stats.trades, res.stats.wins, res.stats.losses,
+                res.stats.win_rate, res.stats.profit_factor, res.stats.avg_return, res.max_drawdown_pct);
+            for t in res.trades.iter().rev().take(20) {
+                println!(
+                    "  {} {} buy={:.2} sell={:.2} net={:+.2}%",
+                    t.close_date,
+                    t.code,
+                    t.buy_price,
+                    t.sell_price,
+                    stocknote_tailpick::net_return_pct(t.buy_price, t.sell_price)
+                );
+            }
         }
         "tailpick-fill" => {
             let signal_id: i64 = rest
@@ -420,6 +465,28 @@ fn run_with_args(args: Vec<String>) -> R {
             let mut trades: Vec<stocknote_tailpick::ClosedTrade> = Vec::new();
             let mut pending: Vec<(i64, String, String, f64, String)> = Vec::new();
             let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+            let live_codes: Vec<String> = signals
+                .iter()
+                .filter(|s| s.11 == "filled")
+                .map(|s| stocknote_quote::format_stock_code(&s.2))
+                .collect();
+            let live = stocknote_quote::fetch_quotes(&live_codes).unwrap_or_default();
+            let live_px: std::collections::HashMap<String, f64> = live
+                .iter()
+                .filter_map(|q| {
+                    let code = q
+                        .code
+                        .trim_start_matches("sh")
+                        .trim_start_matches("sz")
+                        .trim_start_matches("bj")
+                        .to_string();
+                    q.current_price
+                        .as_ref()?
+                        .parse::<f64>()
+                        .ok()
+                        .map(|p| (code, p))
+                })
+                .collect();
             for s in &signals {
                 let fills = db.tailpick_fills_for(s.0)?;
                 let mut buy = None;
@@ -451,8 +518,18 @@ fn run_with_args(args: Vec<String>) -> R {
                         pending.push((s.0, s.2.clone(), s.3.clone(), *b, bd.clone()));
                     }
                 }
+                let mut flags = Vec::new();
+                if let Some((b, _)) = &buy {
+                    if let Some(px) = live_px.get(&s.2) {
+                        let float = stocknote_tailpick::net_return_pct(*b, *px);
+                        flags.push(format!("float={float:+.2}%"));
+                        if *px <= s.12 {
+                            flags.push(format!("STOP<={:.2}", s.12));
+                        }
+                    }
+                }
                 println!(
-                    "#{} {} {} {} score={} status={} pnl={}",
+                    "#{} {} {} {} score={} status={} pnl={} {} stop={:.2} lots={}",
                     s.0,
                     s.1,
                     s.2,
@@ -460,7 +537,10 @@ fn run_with_args(args: Vec<String>) -> R {
                     s.6,
                     s.11,
                     pnl.map(|v| format!("{v:+.2}%"))
-                        .unwrap_or_else(|| "-".into())
+                        .unwrap_or_else(|| "-".into()),
+                    flags.join(" "),
+                    s.12,
+                    s.13
                 );
             }
             if !pending.is_empty() {

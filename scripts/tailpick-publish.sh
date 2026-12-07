@@ -12,8 +12,15 @@ export GH_TOKEN="$(grep -oP '(?<=^GITHUB_TOKEN=).*' /root/.dsh/.env | head -1)"
 ROOT=/workspace/stocknote-rs
 DATA=/tmp/signal-data-tailpick
 DB="${TAILPICK_DB:-/workspace/stocknote-rs/data/tailpick.db}"
+LOCK=/tmp/tailpick-publish.lock
 
 mkdir -p "$(dirname "$DB")"
+# P2-11: one publish at a time; a second 14:30 trigger must not race the clone.
+exec 9>"$LOCK"
+if ! flock -n 9; then
+  echo "SKIP: another tailpick-publish is running"
+  exit 0
+fi
 
 # 0) 交易日/节假日闸门：用腾讯实时指数行情自带的时间戳(f30, YYYYMMDDHHMMSS)
 # 判断今天是否开市；休市时静默退出，不覆盖已有信号。
@@ -40,6 +47,7 @@ fi
 # 1) 跑分析，产出 JSON（信号落到本地 DB，供 tailpick-show/tailpick-fill 统计）
 cd "$ROOT"
 cargo run -q -p stocknote-cli -- tailpick --db "$DB" --out /tmp/tailpick.json --force
+python3 -m json.tool /tmp/tailpick.json >/dev/null || { echo "ERROR: generated JSON invalid"; exit 1; }
 
 # 2) 推送到 signal-data 的 out/tailpick.json（浅克隆，只改这一个文件）
 rm -rf "$DATA"
@@ -51,7 +59,10 @@ git config user.email "tailpick-bot@users.noreply.github.com"
 if ! git diff --quiet -- out/tailpick.json; then
   git add out/tailpick.json
   git commit -q -m "chore: 尾盘选股信号 $(date +%F\ %H:%M)"
-  git push -q origin main
+  if ! git push -q origin main; then
+    echo "ERROR: tailpick.json push failed" >&2
+    exit 1
+  fi
   echo "OK: tailpick.json pushed to signal-data"
 else
   echo "OK: tailpick.json unchanged, skip push"

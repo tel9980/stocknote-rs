@@ -15,6 +15,8 @@ pub enum DbError {
     Sqlite(#[from] rusqlite::Error),
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
+    #[error("{0}")]
+    Invalid(String),
 }
 
 pub type Result<T> = std::result::Result<T, DbError>;
@@ -33,6 +35,8 @@ pub type TailpickSignal = (
     String,
     bool,
     String,
+    f64, // stop_loss
+    i64, // suggested_shares
 );
 
 pub const SCHEMA_VERSION: i32 = 14;
@@ -134,6 +138,9 @@ impl Database {
         // v1..v14 migrations are additive; ensure columns exist for older DBs.
         self.ensure_column("stock_items", "alias", "TEXT")?;
         self.ensure_column("note_assets", "close_date", "INTEGER")?;
+        // P1-6: tailpick risk fields (additive, idempotent)
+        self.ensure_column("tailpick_signals", "stop_loss", "REAL")?;
+        self.ensure_column("tailpick_signals", "suggested_shares", "INTEGER")?;
         Ok(())
     }
 
@@ -601,15 +608,18 @@ impl Database {
         buy_conditions: &str,
         falsify: &str,
         gate_ok: bool,
+        stop_loss: f64,
+        suggested_shares: i64,
     ) -> Result<i64> {
         self.conn.execute(
-        "INSERT INTO tailpick_signals(date,code,name,sector,signal_price,score,signals,buy_conditions,falsify,gate_ok,status)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'signal')
+        "INSERT INTO tailpick_signals(date,code,name,sector,signal_price,score,signals,buy_conditions,falsify,gate_ok,status,stop_loss,suggested_shares)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'signal',?11,?12)
          ON CONFLICT(date,code) DO UPDATE SET
            name=excluded.name, sector=excluded.sector, signal_price=excluded.signal_price,
            score=excluded.score, signals=excluded.signals,
-           buy_conditions=excluded.buy_conditions, falsify=excluded.falsify, gate_ok=excluded.gate_ok",
-        params![date, code, name, sector, signal_price, score, signals, buy_conditions, falsify, gate_ok as i64],
+           buy_conditions=excluded.buy_conditions, falsify=excluded.falsify, gate_ok=excluded.gate_ok,
+           stop_loss=excluded.stop_loss, suggested_shares=excluded.suggested_shares",
+        params![date, code, name, sector, signal_price, score, signals, buy_conditions, falsify, gate_ok as i64, stop_loss, suggested_shares],
     )?;
         Ok(self.conn.last_insert_rowid())
     }
@@ -623,6 +633,45 @@ impl Database {
         shares: f64,
         trade_date: &str,
     ) -> Result<i64> {
+        // P2-12: validate before writing — no orphan fills, bad prices, or
+        // sells that predate the buy.
+        if !self
+            .conn
+            .query_row(
+                "SELECT 1 FROM tailpick_signals WHERE id=?1",
+                params![signal_id],
+                |_| Ok(()),
+            )
+            .map(|_| true)
+            .unwrap_or(false)
+        {
+            return Err(DbError::Invalid("signal not found".into()));
+        }
+        if !price.is_finite() || price <= 0.0 || !shares.is_finite() || shares < 0.0 {
+            return Err(DbError::Invalid(
+                "price and shares must be non-negative finite".into(),
+            ));
+        }
+        if side == "sell" {
+            let has_buy = self
+                .conn
+                .query_row(
+                    "SELECT 1 FROM tailpick_fills WHERE signal_id=?1 AND side='buy' LIMIT 1",
+                    params![signal_id],
+                    |_| Ok(()),
+                )
+                .map(|_| true)
+                .unwrap_or(false);
+            if !has_buy {
+                return Err(DbError::Invalid("sell requires an existing buy".into()));
+            }
+            let buy_date: String = self.conn.query_row(
+                "SELECT trade_date FROM tailpick_fills WHERE signal_id=?1 AND side='buy' ORDER BY id LIMIT 1",
+                params![signal_id], |r| r.get(0))?;
+            if trade_date < buy_date.as_str() {
+                return Err(DbError::Invalid("sell date cannot precede buy date".into()));
+            }
+        }
         self.conn.execute(
         "INSERT INTO tailpick_fills(signal_id,side,price,shares,trade_date) VALUES(?1,?2,?3,?4,?5)",
         params![signal_id, side, price, shares, trade_date],
@@ -655,7 +704,7 @@ impl Database {
     /// tailpick: load every signal with its fills, newest first.
     pub fn list_tailpick_signals(&self) -> Result<Vec<TailpickSignal>> {
         let mut st = self.conn.prepare(
-        "SELECT id,date,code,name,sector,signal_price,score,signals,buy_conditions,falsify,gate_ok,status
+        "SELECT id,date,code,name,sector,signal_price,score,signals,buy_conditions,falsify,gate_ok,status,stop_loss,suggested_shares
          FROM tailpick_signals ORDER BY date DESC, id DESC",
     )?;
         let rows = st.query_map([], |r| {
@@ -672,6 +721,8 @@ impl Database {
                 r.get(9)?,
                 r.get::<_, i64>(10)? != 0,
                 r.get(11)?,
+                r.get(12)?,
+                r.get(13)?,
             ))
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -876,6 +927,7 @@ CREATE TABLE IF NOT EXISTS tailpick_signals (
  sector TEXT NOT NULL, signal_price REAL NOT NULL, score INTEGER NOT NULL,
  signals TEXT NOT NULL, buy_conditions TEXT NOT NULL, falsify TEXT NOT NULL,
  gate_ok INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'signal',
+ stop_loss REAL NOT NULL DEFAULT 0, suggested_shares INTEGER NOT NULL DEFAULT 0,
  UNIQUE(date, code)
 );
 CREATE TABLE IF NOT EXISTS tailpick_fills (

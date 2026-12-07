@@ -20,11 +20,20 @@ pub struct Gate {
     pub indices: Vec<IndexItem>,
     pub up: i64,
     pub down: i64,
+    /// "live" / "snapshot" — source of the index quote and breadth feed.
+    pub index_source: String,
+    pub breadth_source: String,
 }
 
 /// 大盘大跌闸门：主要指数任一跌超 -2%，或全市场下跌家数占比 > 80%。
 /// 阈值集中在这里，便于按风险偏好调整。
-pub fn market_gate(indices: &[(String, f64)], up: i64, down: i64) -> Gate {
+pub fn market_gate(
+    indices: &[(String, f64)],
+    up: i64,
+    down: i64,
+    index_source: &str,
+    breadth_source: &str,
+) -> Gate {
     let mut worst = None;
     let mut worst_name = String::new();
     for (name, chg) in indices {
@@ -59,6 +68,8 @@ pub fn market_gate(indices: &[(String, f64)], up: i64, down: i64) -> Gate {
             .collect(),
         up,
         down,
+        index_source: index_source.to_string(),
+        breadth_source: breadth_source.to_string(),
     }
 }
 
@@ -121,6 +132,10 @@ pub struct Pick {
     pub buy_price: Option<f64>,
     pub sell_price: Option<f64>,
     pub pnl_pct: Option<f64>,
+    /// P1-6: strategy stop price (signal_price × (1 - stop_loss_pct/100)).
+    pub stop_loss: f64,
+    /// Suggested position in shares (100-share lots), based on a 10k CNY unit.
+    pub suggested_shares: i64,
 }
 
 /// One closed round-trip read from the DB — used for fee-adjusted stats.
@@ -173,6 +188,8 @@ pub struct TailpickOutput {
     pub stats: Stats,
     /// true when Eastmoney rate-limited and local boards.json fallback was used.
     pub degraded: bool,
+    /// true when any gate input came from a snapshot rather than a live feed.
+    pub stale: bool,
     /// signals with a buy fill but no sell fill (next-day sell reminder).
     pub pending_sells: Vec<PendingSell>,
 }
@@ -252,6 +269,46 @@ pub fn parse_kline_bars(arr: &[serde_json::Value], prefer_qfq: bool) -> Vec<stoc
 
 /// Pick top N stocks from the given sectors using the golden-gated review engine.
 /// limitup_codes: set of codes that hit limit-up today (from 涨停池).
+/// P0-2: build strategy-specific entry / invalidation text. `entry=true`
+/// describes the hit condition; `false` describes the opposite (stop logic).
+fn trade_conditions(
+    row: &stocknote_review::Row,
+    cfg: &stocknote_review::Config,
+    entry: bool,
+) -> String {
+    let ma20 = row.ma20.unwrap_or(0.0);
+    let ma60 = row.ma60.unwrap_or(0.0);
+    // hi20 is not in Row; recompute from the same bars is not possible here.
+    // Use close/ATR-based levels that are faithful to the hit strategies.
+    let parts: Vec<String> = row
+        .sig
+        .iter()
+        .map(|s| match (*s, entry) {
+            ("s1", true) => format!(
+                "多头排列 MA20 {ma20:.2}>MA60 {ma60:.2} 且 RSI {:.0}-{}",
+                cfg.rsi_low, cfg.rsi_high
+            ),
+            ("s1", false) => format!("收盘跌破 MA20 {ma20:.2} 或 RSI>{:.0}", cfg.rsi_high),
+            ("s2", true) => format!("回踩 MA20 {ma20:.2} ±2.5% 且 MA60 上行 且 RSI≤58"),
+            ("s2", false) => format!("收盘偏离 MA20 {ma20:.2} 超 2.5% 且 RSI>58"),
+            ("s3", true) => format!(
+                "接近20日新高 {:.2} 且量比≥{} 且 ATR≤{:.1}%",
+                row.close, cfg.vol_ratio, cfg.atr_max
+            ),
+            ("s3", false) => format!("收盘跌破 MA20 {ma20:.2} 或量比<{}", cfg.vol_ratio),
+            ("s4", true) => format!("RSI<30 超跌且价格<MA60 {:.2}×0.92", ma60),
+            ("s4", false) => format!("收盘回升至 MA60 {:.2} 上方或 RSI≥30", ma60),
+            _ => String::new(),
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        "-".into()
+    } else {
+        parts.join("；")
+    }
+}
+
 pub fn pick_stocks(
     sector_constituents: &HashMap<String, Vec<(String, String)>>,
     klines: &HashMap<String, Vec<stocknote_review::Bar>>,
@@ -288,6 +345,11 @@ pub fn pick_stocks(
             let Some(mut row) = stocknote_review::analyze(&st, &cfg) else {
                 continue;
             };
+            // P0-1: a pick must hit at least one real strategy. Bonus-only
+            // entries (e.g. score=6 from RSI<35) are not trade signals.
+            if row.sig.is_empty() {
+                continue;
+            }
             // 叠加短线因子：涨停基因、低吸位置、量比。
             let mut bonus = 0i64;
             if limitup_codes.contains(code) {
@@ -303,8 +365,21 @@ pub fn pick_stocks(
             rows.push((row, name.clone()));
         }
         rows.sort_by_key(|a| std::cmp::Reverse(a.0.score));
-        for (row, _name) in rows.into_iter().take(1) {
+        // P1-8: allow a second name from a sector only if it clearly outranks
+        // the first (>5 pts); global dedup by code happens after collection.
+        let take_n = if rows.len() > 1 && rows[0].0.score.saturating_sub(rows[1].0.score) > 5 {
+            2
+        } else {
+            1
+        };
+        for (row, _name) in rows.into_iter().take(take_n) {
             let signals: Vec<String> = row.sig.iter().map(|s| s.to_string()).collect();
+            // Compute strategy text before moving row's String fields into Pick.
+            let buy_conditions = trade_conditions(&row, &cfg, true);
+            let falsify = trade_conditions(&row, &cfg, false);
+            let stop_loss = row.close * 0.96; // default -4% hard stop
+            let suggested_shares = ((10_000.0 / row.close.max(0.01)) / 100.0).floor() as i64 * 100;
+            let suggested_shares = suggested_shares.max(100);
             picks.push(Pick {
                 signal_id: None,
                 code: row.code,
@@ -313,19 +388,21 @@ pub fn pick_stocks(
                 signal_price: row.close,
                 score: row.score,
                 signals,
-                buy_conditions: format!(
-                    "站稳MA20 {:.2} 且 RSI<70 且量比>1.2",
-                    row.ma20.unwrap_or(0.0)
-                ),
-                falsify: format!("收盘跌破MA20 {:.2} 且量比>1.5", row.ma20.unwrap_or(0.0)),
+                buy_conditions,
+                falsify,
                 status: "signal".into(),
                 buy_price: None,
                 sell_price: None,
                 pnl_pct: None,
+                stop_loss,
+                suggested_shares,
             });
         }
     }
     picks.sort_by_key(|a| std::cmp::Reverse(a.score));
+    // Global dedup by code, then keep up to max.
+    let mut seen = std::collections::HashSet::new();
+    picks.retain(|p| seen.insert(p.code.clone()));
     picks.truncate(max);
     picks
 }
@@ -354,25 +431,70 @@ fn diff_items(v: &serde_json::Value) -> Vec<serde_json::Value> {
     Vec::new()
 }
 
-/// P1-6: live up/down counts from Eastmoney ulist f104/f105 across the five
-/// main indices. Sums are a market-breadth proxy used by the big-drop gate.
-pub fn fetch_live_breadth() -> Option<(i64, i64)> {
-    let url = "https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&invt=2&fields=f12,f14,f104,f105,f106&secids=1.000001,0.399001,0.399006,1.000688,0.899050";
-    let text = http_get(url).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let diff = v.get("data")?.get("diff")?;
+/// P1-5: whole-market breadth from Eastmoney clist, one caliber (all A shares:
+/// SH main+STAR, SZ main+ChiNext, BJ). Eastmoney caps `pz` at 100, so a single
+/// top-100 page is NOT the whole market — instead binary-search the first
+/// negative change in the f3-descending list (≈7 small requests), count the
+/// positives on the preceding page, and derive the exact up/down counts.
+/// Returns None (→ snapshot fallback) on any failure, including rate limiting.
+fn breadth_page(pn: usize) -> Option<(Vec<f64>, i64)> {
+    let url = format!(
+        "https://push2.eastmoney.com/api/qt/clist/get?pn={pn}&pz=100&po=1&np=1&fltt=2&invt=2&fid=f3&fs=m%3A0%2Bt%3A6%2Cm%3A0%2Bt%3A80%2Cm%3A1%2Bt%3A2%2Cm%3A1%2Bt%3A23%2Cm%3A0%2Bt%3A81%2Bs%3A2048&fields=f3"
+    );
+    let v: serde_json::Value = serde_json::from_str(&http_get(&url).ok()?).ok()?;
+    let data = v.get("data")?;
+    let total = data.get("total")?.as_i64().unwrap_or(0);
+    let diff = data.get("diff")?;
     let items: Vec<serde_json::Value> = diff.as_array().cloned().unwrap_or_else(|| {
         diff.as_object()
             .map(|o| o.values().cloned().collect())
             .unwrap_or_default()
     });
-    let mut up = 0i64;
-    let mut down = 0i64;
-    for it in items {
-        up += it.get("f104").and_then(|x| x.as_i64()).unwrap_or(0);
-        down += it.get("f105").and_then(|x| x.as_i64()).unwrap_or(0);
+    if items.is_empty() {
+        return None;
     }
-    if up + down > 0 {
+    let changes: Vec<f64> = items
+        .iter()
+        .filter_map(|it| it.get("f3").and_then(|x| x.as_f64()))
+        .collect();
+    if changes.is_empty() {
+        return None;
+    }
+    Some((changes, total))
+}
+
+pub fn fetch_live_breadth() -> Option<(i64, i64)> {
+    let (first, total) = breadth_page(1)?;
+    if total <= 0 {
+        return None;
+    }
+    let pages = ((total + 99) / 100) as usize;
+    // All top-ranked names are rising → up = total.
+    if *first.last()? > 0.0 {
+        return Some((total, 0));
+    }
+    // Even the first name is falling → no risers at all.
+    if first[0] < 0.0 {
+        return Some((0, total));
+    }
+    // Smallest page whose LAST row is <= 0 — that page contains the boundary.
+    let mut lo = 1usize;
+    let mut hi = pages;
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let (changes, _) = breadth_page(mid)?;
+        if *changes.last()? <= 0.0 {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    let boundary = lo;
+    let (changes, _) = breadth_page(boundary)?;
+    let up =
+        ((boundary - 1) as i64) * 100 + changes.iter().take_while(|p| **p > 0.0).count() as i64;
+    let down = total - up;
+    if up >= 0 && down >= 0 {
         Some((up, down))
     } else {
         None
@@ -444,6 +566,122 @@ pub fn fallback_sectors_from_boards(
     rank_sectors(&raw, limitup_counts, continuity)
 }
 
+/// Fetch one stock's daily bars: fqkline (前复权) first, plain kline fallback.
+/// Both Tencent endpoints return [date, open, close, high, low, volume].
+pub fn fetch_stock_bars(code: &str) -> Option<Vec<stocknote_review::Bar>> {
+    let sym = format!("{}{}", market_prefix(code), code);
+    let urls = [
+        format!("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={sym},day,,,250,qfq"),
+        format!("https://web.ifzq.gtimg.cn/appstock/app/kline/kline?param={sym},day,,,250"),
+    ];
+    urls.iter().find_map(|kurl| {
+        http_get(kurl)
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|v| {
+                v.get("data")
+                    .and_then(|d| d.get(&sym))
+                    .and_then(|s| s.get("qfqday").or_else(|| s.get("day")))
+                    .and_then(|a| a.as_array())
+                    .map(|a| parse_kline_bars(a, true))
+            })
+            .filter(|b| !b.is_empty())
+    })
+}
+
+/// Date-bounded fetch for backfills: keep only bars on or before `end` so a
+/// rerun of 2026-12-07 scores that close, not today's.
+pub fn fetch_stock_bars_until(code: &str, end: &str) -> Option<Vec<stocknote_review::Bar>> {
+    let bars = fetch_stock_bars(code)?;
+    let cut: Vec<_> = bars.into_iter().filter(|b| b.d.as_str() <= end).collect();
+    if cut.len() >= 61 {
+        Some(cut)
+    } else {
+        None
+    }
+}
+
+/// Backtest result: fee-adjusted closed trades plus a simple max drawdown.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BacktestResult {
+    pub codes: Vec<String>,
+    pub from: String,
+    pub to: String,
+    pub trades: Vec<ClosedTrade>,
+    pub stats: Stats,
+    pub max_drawdown_pct: f64,
+}
+
+/// Walk forward over historical daily bars with the same golden-gated engine.
+/// A signal is entered at that day's close and exited at the next day's close;
+/// from/to filter on the exit date.
+pub fn run_backtest(codes: &[String], from: &str, to: &str) -> BacktestResult {
+    let cfg = stocknote_review::Config {
+        s1: true,
+        s2: true,
+        s3: true,
+        s4: true,
+        vol_ratio: 0.9,
+        rsi_low: 20.0,
+        rsi_high: 75.0,
+        atr_max: 8.0,
+    };
+    let mut trades = Vec::new();
+    for code in codes {
+        let Some(bars) = fetch_stock_bars(code) else {
+            continue;
+        };
+        for i in 61..bars.len().saturating_sub(1) {
+            let exit = &bars[i + 1];
+            if exit.d.as_str() < from || exit.d.as_str() > to {
+                continue;
+            }
+            let st = stocknote_review::Stock {
+                code: code.clone(),
+                name: String::new(),
+                market: String::new(),
+                bars: bars[..=i].to_vec(),
+            };
+            let Some(row) = stocknote_review::analyze(&st, &cfg) else {
+                continue;
+            };
+            if row.sig.is_empty() {
+                continue;
+            }
+            trades.push(ClosedTrade {
+                signal_id: -1,
+                code: code.clone(),
+                name: row.name.clone(),
+                buy_price: bars[i].c,
+                sell_price: exit.c,
+                close_date: exit.d.clone(),
+            });
+        }
+    }
+    trades.sort_by(|a, b| a.close_date.cmp(&b.close_date));
+    let returns: Vec<f64> = trades
+        .iter()
+        .map(|t| net_return_pct(t.buy_price, t.sell_price))
+        .collect();
+    let stats = compute_stats("backtest", &returns);
+    let mut equity: f64 = 0.0;
+    let mut peak: f64 = 0.0;
+    let mut max_dd: f64 = 0.0;
+    for r in &returns {
+        equity += r;
+        peak = peak.max(equity);
+        max_dd = max_dd.min(equity - peak);
+    }
+    BacktestResult {
+        codes: codes.to_vec(),
+        from: from.into(),
+        to: to.into(),
+        trades,
+        stats,
+        max_drawdown_pct: max_dd,
+    }
+}
+
 /// 14:30 实时指数涨跌：腾讯 qt.gtimg.cn（GBK）。字段 [3]=现价 [4]=昨收。
 /// 失败时返回 Err，run_analysis 会退回 signal-data 的 indices.json 快照。
 pub fn fetch_live_indices() -> Result<Vec<(String, f64)>, String> {
@@ -504,33 +742,51 @@ pub fn run_analysis() -> TailpickOutput {
 /// Full analysis. `extra`: persisted signal ids / fills, injected by the CLI so
 /// the published JSON carries real stats/signal ids without a DB dep here.
 pub fn run_analysis_with(extra: Option<AnalysisExtras>) -> TailpickOutput {
+    run_analysis_on(extra, &today_iso())
+}
+
+/// Same analysis for an explicit date (used by --date backfills).
+pub fn run_analysis_on(extra: Option<AnalysisExtras>, date: &str) -> TailpickOutput {
+    let run_today = date == today_iso();
     // 1) Gate: prefer LIVE index quotes at 14:30; fall back to the
     // signal-data snapshot only if the live feed fails.
     let mut indices: Vec<(String, f64)> = Vec::new();
-    match fetch_live_indices() {
-        Ok(live) if !live.is_empty() => indices = live,
-        _ => {
-            if let Ok(v) = fetch_json("indices.json") {
-                if let Some(items) = v.get("items").and_then(|x| x.as_array()) {
-                    for it in items {
-                        let name = it
-                            .get("name")
-                            .and_then(|x| x.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        let chg = it.get("chg").and_then(|x| x.as_f64()).unwrap_or(0.0);
-                        if !name.is_empty() {
-                            indices.push((name, chg));
-                        }
+    let mut index_source = if run_today { "live" } else { "snapshot" };
+    if run_today {
+        match fetch_live_indices() {
+            Ok(live) if !live.is_empty() => indices = live,
+            _ => {
+                index_source = "snapshot";
+            }
+        }
+    }
+    if index_source == "snapshot" {
+        if let Ok(v) = fetch_json("indices.json") {
+            if let Some(items) = v.get("items").and_then(|x| x.as_array()) {
+                for it in items {
+                    let name = it
+                        .get("name")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let chg = it.get("chg").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                    if !name.is_empty() {
+                        indices.push((name, chg));
                     }
                 }
             }
         }
     }
-    // P1-6: real-time breadth from Eastmoney (f104=up, f105=down);
-    // fall back to the stats.json snapshot only when the live feed fails.
-    let mut breadth = fetch_live_breadth();
+    // Breadth: live whole-A clist for today; explicit backfills use the
+    // dated pipeline snapshot (and are marked stale in the output).
+    let mut breadth_source = if run_today { "live" } else { "snapshot" };
+    let mut breadth = if run_today {
+        fetch_live_breadth()
+    } else {
+        None
+    };
     if breadth.is_none() {
+        breadth_source = "snapshot";
         if let Ok(v) = fetch_json("stats.json") {
             breadth = Some((
                 v.get("up").and_then(|x| x.as_i64()).unwrap_or(0),
@@ -539,7 +795,7 @@ pub fn run_analysis_with(extra: Option<AnalysisExtras>) -> TailpickOutput {
         }
     }
     let (up, down) = breadth.unwrap_or((0, 0));
-    let gate = market_gate(&indices, up, down);
+    let gate = market_gate(&indices, up, down, index_source, breadth_source);
 
     // 2) Sector fund-flow + limit-up pool.
     let sector_url = "https://push2.eastmoney.com/api/qt/clist/get?pn=1&pz=40&po=1&fid=f62&fs=m%3A90%2Bt%3A2&fields=f12,f14,f2,f3,f62,f184";
@@ -549,7 +805,7 @@ pub fn run_analysis_with(extra: Option<AnalysisExtras>) -> TailpickOutput {
         .map(|v| diff_items(&v))
         .unwrap_or_default();
     let zt_url = "https://push2ex.eastmoney.com/getTopicZTPool?ut=7eea3edcaed734bea9cbfc24409ed989&dpt=wz.ztzt&Pageindex=0&pagesize=200&sort=fbt:asc&date=";
-    let date_compact = Local::now().format("%Y%m%d").to_string();
+    let date_compact = date.replace('-', "");
     let zt_pool = http_get(&format!("{zt_url}{date_compact}"))
         .ok()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
@@ -613,7 +869,8 @@ pub fn run_analysis_with(extra: Option<AnalysisExtras>) -> TailpickOutput {
     // 3) For each top sector, take a handful of candidates (limit-up members
     // first, then top movers) and score them with the golden-gated engine.
     let mut constituents: HashMap<String, Vec<(String, String)>> = HashMap::new();
-    let mut klines: HashMap<String, Vec<stocknote_review::Bar>> = HashMap::new();
+    let mut all_codes: Vec<String> = Vec::new();
+    let mut code_owner: HashMap<String, String> = HashMap::new();
     for sec in &sectors {
         let cons_url = format!(
             "https://push2.eastmoney.com/api/qt/clist/get?pn=1&pz=30&po=1&fid=f3&fs=b:{}&fields=f12,f14,f3",
@@ -658,40 +915,52 @@ pub fn run_analysis_with(extra: Option<AnalysisExtras>) -> TailpickOutput {
             .collect();
         // limit-up members first
         cand.sort_by_key(|(c, _)| !limitup_codes.contains(c));
-        cand.truncate(12);
+        cand.truncate(20); // P1-8: wider candidate pool
         for (code, _) in &cand {
-            if klines.contains_key(code) {
+            code_owner
+                .entry(code.clone())
+                .or_insert_with(|| sec.name.clone());
+            if all_codes.contains(code) {
                 continue;
             }
-            let sym = format!("{}{}", market_prefix(code), code);
-            // fqkline(前复权) first; if it 501s / is empty, fall back to the
-            // plain kline endpoint — both return [date,o,c,h,l,v] arrays.
-            let urls = [
-                format!(
-                    "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={sym},day,,,80,qfq"
-                ),
-                format!("https://web.ifzq.gtimg.cn/appstock/app/kline/kline?param={sym},day,,,80"),
-            ];
-            let bars = urls.iter().find_map(|kurl| {
-                http_get(kurl)
-                    .ok()
-                    .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-                    .and_then(|v| {
-                        v.get("data")
-                            .and_then(|d| d.get(&sym))
-                            .and_then(|s| s.get("qfqday").or_else(|| s.get("day")))
-                            .and_then(|a| a.as_array())
-                            .map(|a| parse_kline_bars(a, true))
-                    })
-                    .filter(|b| !b.is_empty())
-            });
-            if let Some(bars) = bars {
-                klines.insert(code.clone(), bars);
-            }
+            all_codes.push(code.clone());
         }
         constituents.insert(sec.code.clone(), cand);
     }
+    // P2-9: fetch K lines concurrently with a bounded (4) worker pool.
+    // std::thread::scope keeps this zero-dependency; each worker writes into a
+    // disjoint slot of a pre-sized Vec<Option<Bar>>.
+    let slot_mutex = std::sync::Mutex::new(vec![None; all_codes.len()]);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..all_codes.len().min(4) {
+            let codes = &all_codes;
+            let slot_mutex = &slot_mutex;
+            let next = &next;
+            scope.spawn(move || loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i >= codes.len() {
+                    break;
+                }
+                let bars = if run_today {
+                    fetch_stock_bars(&codes[i])
+                } else {
+                    fetch_stock_bars_until(&codes[i], date)
+                };
+                if let Ok(mut guard) = slot_mutex.lock() {
+                    guard[i] = bars;
+                }
+            });
+        }
+    });
+    let slots = slot_mutex.into_inner().unwrap_or_else(|e| e.into_inner());
+    let klines: HashMap<String, Vec<stocknote_review::Bar>> = all_codes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, code)| slots[i].clone().map(|b| (code.clone(), b)))
+        .collect();
     let _ = sector_of_code; // retained for future sector tagging of limit-ups
+    let _ = code_owner;
     let degraded_flag = degraded && !sectors.is_empty();
     let mut picks = pick_stocks(&constituents, &klines, &limitup_codes, &sectors, 3);
     // P0-2: attach persisted signal ids so users can call tailpick-fill <id>.
@@ -702,8 +971,12 @@ pub fn run_analysis_with(extra: Option<AnalysisExtras>) -> TailpickOutput {
     }
 
     TailpickOutput {
-        updated: now_label(),
-        date: today_iso(),
+        updated: if run_today {
+            now_label()
+        } else {
+            format!("{date} 14:30")
+        },
+        date: date.to_string(),
         gate,
         sectors,
         picks,
@@ -720,6 +993,7 @@ pub fn run_analysis_with(extra: Option<AnalysisExtras>) -> TailpickOutput {
                 avg_return: 0.0,
             }),
         degraded: degraded_flag,
+        stale: index_source == "snapshot" || breadth_source == "snapshot",
         pending_sells: extra.as_ref().map(|e| e.2.clone()).unwrap_or_default(),
     }
 }
@@ -797,13 +1071,15 @@ mod tests {
             &[("上证指数".into(), -2.5), ("创业板指".into(), -1.0)],
             400,
             5000,
+            "live",
+            "live",
         );
         assert!(!g.ok);
         assert!(g.reason.contains("上证指数"));
     }
     #[test]
     fn gate_blocks_breadth() {
-        let g = market_gate(&[("上证指数".into(), -0.5)], 100, 1000);
+        let g = market_gate(&[("上证指数".into(), -0.5)], 100, 1000, "live", "snapshot");
         assert!(!g.ok);
         assert!(g.reason.contains("下跌占比"));
     }
@@ -813,6 +1089,8 @@ mod tests {
             &[("上证指数".into(), 0.3), ("创业板指".into(), -1.2)],
             3000,
             2500,
+            "live",
+            "live",
         );
         assert!(g.ok);
     }
