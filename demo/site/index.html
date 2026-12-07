@@ -107,6 +107,7 @@
   <div class="card">
     <label>选股 <span style="font-weight:400;color:#888">— 买入价/卖出价 直接在这一列填，回车保存（只存在本机浏览器）</span></label>
     <div style="margin:0 0 8px"><button id="btn-tp-export" class="ghost" type="button">导出成交记录 CSV</button> <button id="btn-tp-clear" class="ghost" type="button">清空本机成交记录</button></div>
+    <div class="status" style="margin:-4px 0 8px;color:#888">导出后在本机跑 <code>stocknote tailpick-import-fills --file 成交记录_YYYY-MM-DD.csv</code>，把浏览器里的成交价并进数据库，统计/回测/导出就都认它了（重复导入不会重复记账）。</div>
     <div style="overflow-x:auto"><table id="tp-picks"><thead><tr><th>编号</th><th>代码</th><th>名称</th><th>板块</th><th>信号价</th><th>评分</th><th>信号</th><th>买入条件</th><th>证伪条件</th><th>状态</th><th>买入价</th><th>卖出价</th><th>盈亏%</th><th>止损</th><th>建议股数</th></tr></thead><tbody></tbody></table></div>
   </div>
   <div class="card">
@@ -299,6 +300,20 @@ const TP_URLS=[
   'https://ag.1211.cc.cd/sig/tailpick.json',
   'https://raw.githubusercontent.com/tel9980/signal-data/main/out/tailpick.json'
 ];
+// health.json is written by every publish run, ok or not. Without it a silent
+// 14:30 failure is indistinguishable from "no signal today".
+const TP_HEALTH_URLS=TP_URLS.map(u=>u.replace(/tailpick\.json$/,'health.json'));
+async function healthNote(){
+  const got=await Promise.all(TP_HEALTH_URLS.map(async u=>{
+    try{ return await fetchJson(u,4000); }catch(e){ return null; }
+  }));
+  let h=null;
+  for(const x of got){ if(x && (!h || String(x.updated||'')>String(h.updated||''))) h=x; }
+  if(!h) return '';
+  const when=tpVal(h.updated).replace('T',' ').slice(0,16);
+  if(h.status==='ok') return ` ｜ 最近一次任务 ${when} 已成功发布`;
+  return ` ｜ 最近一次任务 ${when} 未发布（${tpVal(h.stage)}）${h.message?'：'+h.message:''}`;
+}
 function showTab(which){
   const isTail=which==='tailpick';
   document.getElementById('section-fupan').style.display=isTail?'none':'';
@@ -484,7 +499,7 @@ async function loadTailpick(){
     if(!x) continue;
     if(!d || String(x.updated||'')>String(d.updated||'')) d=x;
   }
-  if(!d||!d.updated){ tpReset('暂无信号'); return; }
+  if(!d||!d.updated){ tpReset('暂无信号'+(await healthNote())); return; }
   // P0-4: today's 14:30 signal only — never present a stale file as today's result.
   const now=new Date();
   const today=new Date(now.getFullYear(),now.getMonth(),now.getDate());
@@ -499,13 +514,15 @@ async function loadTailpick(){
     // the date twice ("2026-12-07 2026-12-07 09:58") and told people to wait
     // for 14:30 even after 14:30 had passed.
     const stamp=tpVal(d.updated);
+    let why;
     if(!isToday){
-      tpReset('当前文件是 '+stamp+' 的旧数据，今日 14:30 后自动更新');
+      why='当前文件是 '+stamp+' 的旧数据，今日 14:30 后自动更新';
     }else if(now.getHours()*60+now.getMinutes()<14*60+30){
-      tpReset('今日 14:30 发布，届时自动刷新（当前文件 '+stamp+'）');
+      why='今日 14:30 发布，届时自动刷新（当前文件 '+stamp+'）';
     }else{
-      tpReset('今日信号未发布（最近一次 '+stamp+'）。原因通常是数据源降级或行情未更新，闸门主动拒绝发布——宁可没信号，也不发次品。详见下方说明');
+      why='今日信号未发布（最近一次 '+stamp+'）。原因通常是数据源降级或行情未更新，闸门主动拒绝发布——宁可没信号，也不发次品。详见下方说明';
     }
+    tpReset(why+(await healthNote()));
     return;
   }
   st.textContent='已加载';

@@ -71,6 +71,8 @@ stocknote tailpick --db /tmp/tailpick.db --date 2026-12-07 --out /tmp/tailpick.j
 # 导出：CSV 供手工下单核对，或台账口径 JSON（人工确认后再并入公开台账）
 stocknote tailpick-export --db /tmp/tailpick.db --format=csv --out /tmp/picks.csv
 stocknote tailpick-export --db /tmp/tailpick.db --format=ledger --out /tmp/entries.json
+# 把网页里填的成交价并进库（重复导入不会重复记账）
+stocknote tailpick-import-fills --file 成交记录_2026-12-07.csv --db /tmp/tailpick.db
 ```
 
 - 盈亏口径：**净收益 = (卖出/买入 - 1 - 双边万2.5佣金 - 卖出千1印花税) × 100%**；月末/年终按**卖出平仓日**归期。页面上统计直接来自本地 DB 的真实成交，不再写死为 0。`tailpick-show` 对未平仓信号用腾讯实时现价算浮盈，触及 -4% 止损价打 `STOP` 标记。
@@ -99,6 +101,10 @@ stocknote tailpick-export --db /tmp/tailpick.db --format=ledger --out /tmp/entri
 - 标的过滤（P1-6）：**不做科创板（688/689）、北交所（43x/8xx/920）、ST/*ST/PT、退市整理期（名称含「退」）**。选股候选池、回测、涨停加分三处同时过滤；名称未知时只按代码过滤，不误杀。选股、回测、涨停加分三处同时过滤；闸门也不再参考科创50/北证50——不持有的标的，其暴跌不该关掉主板。
 - 名称回填：板块成分接口降级时只拿得到代码，用 `names.json` 回填，避免发布出「代码无名」的信号。
 - 成交价录入（两条路，字段一致）：网页版在选股表的「买入价 / 卖出价」两列直接填，回车即存 `localStorage`（只在本机，无账号）；终端用 `stocknote tailpick-fill <编号> <buy|sell> <价格> --shares N`，写入 `tailpick_fills` 表并参与 `tailpick-show` 的盈亏统计。
+- 成交记录汇合（⑨）：网页「导出成交记录 CSV」后跑 `stocknote tailpick-import-fills --file 成交记录_YYYY-MM-DD.csv`，把浏览器里的成交价并进 SQLite。导入前先清该信号的旧记录再写，**重复导入不会重复记账**；库里没有的编号会跳过并逐条打印。这样网页是输入面、CLI 是账本，统计/回测/导出只有一个真相。
+- K 线缓存（⑤）：日线按代码缓存在 `$STOCKNOTE_CACHE_DIR`（默认 `~/.cache/stocknote/klines`）。**收盘后**当天的 K 线不再变，同一交易日的缓存永久复用；**盘中**用 600 秒 TTL（`KLINE_CACHE_TTL_SECS`），既不会拿隔夜数据当实时，也不会在 14:30 重试时重拉 60 次。`STOCKNOTE_NO_CACHE=1` 可强制走网络。实测冷启 22s → 热启 7s。
+- 失败告警（⑧）：每次发布——成功或被闸门拒绝——都会把 `out/health.json` 写进 signal-data（`status`/`stage`/`message`/`updated`）。页面的「今日信号未发布」提示会带上最近一次任务的执行时间与原因，因此「任务根本没跑」和「跑了但被拒」不再看起来一样。
+- 代码结构（⑦）：`crates/tailpick/src/` 拆成 `net.rs`（curl / JSON / signal-data 双镜像 URL）、`kline.rs`（日线抓取 + 缓存 + 停牌除权判定）、`backtest.rs`（回测 / 成本模型 / 次日回填）、`lib.rs`（闸门 / 板块 / 选股 / 仓位）。对外 API 由 `lib.rs` 统一 `pub use`，调用方路径不变。
 
 ## 本地 Web 界面
 

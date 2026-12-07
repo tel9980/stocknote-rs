@@ -37,6 +37,9 @@ fn usage() {
     eprintln!(
         "  stocknote tailpick-export [--db PATH] [--format=csv|ledger] [--out FILE]  export signals for order entry / 台账"
     );
+    eprintln!(
+        "  stocknote tailpick-import-fills --file FILLS.csv [--db PATH]  merge the page's 成交记录 export into SQLite"
+    );
     eprintln!("  stocknote tailpick-show [--db PATH] [--period month|year|all]  signals, fills & PnL stats");
     eprintln!("  stocknote tailpick-settle [--db PATH]  auto-record next-day result for every past signal");
     eprintln!(
@@ -99,6 +102,66 @@ fn need<'a>(rest: &'a [String], what: &str) -> Result<&'a str, Box<dyn Error>> {
     rest.first()
         .map(String::as_str)
         .ok_or_else(|| format!("{what} requires a file/argument").into())
+}
+
+/// Split one CSV line, honouring double-quoted fields and "" escapes.
+fn split_csv_line(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' if in_quotes => {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            }
+            '"' => in_quotes = true,
+            ',' if !in_quotes => out.push(std::mem::take(&mut cur)),
+            _ => cur.push(c),
+        }
+    }
+    out.push(cur);
+    out
+}
+
+/// One row of the page's 成交记录 export: (signal_id, buy, sell, shares).
+type FillRow = (i64, Option<f64>, Option<f64>, Option<f64>);
+
+fn parse_fills_csv(text: &str) -> Result<Vec<FillRow>, Box<dyn Error>> {
+    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+    let header = lines.next().ok_or("empty fills csv")?;
+    let header = header.trim_start_matches('\u{feff}');
+    let cols = split_csv_line(header);
+    let idx = |names: &[&str]| cols.iter().position(|c| names.contains(&c.trim()));
+    let i_id = idx(&["编号", "signal_id", "id"]).ok_or("fills csv 缺少 编号/signal_id 列")?;
+    let i_buy = idx(&["买入价", "buy_price", "buy"]);
+    let i_sell = idx(&["卖出价", "sell_price", "sell"]);
+    let i_shares = idx(&["股数", "shares"]);
+    let mut rows = Vec::new();
+    for ln in lines {
+        let f = split_csv_line(ln);
+        let num = |i: Option<usize>| -> Option<f64> {
+            i.and_then(|i| f.get(i))
+                .map(|v| v.trim())
+                .filter(|v| !v.is_empty())
+                .and_then(|v| v.parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v > 0.0)
+        };
+        let Some(id) = f.get(i_id).and_then(|v| v.trim().parse::<i64>().ok()) else {
+            continue;
+        };
+        let (buy, sell, shares) = (num(i_buy), num(i_sell), num(i_shares));
+        if buy.is_none() && sell.is_none() {
+            continue;
+        }
+        rows.push((id, buy, sell, shares));
+    }
+    Ok(rows)
 }
 
 fn run() -> R {
@@ -739,6 +802,67 @@ fn run_with_args(args: Vec<String>) -> R {
                 }
             }
         }
+        "tailpick-import-fills" => {
+            // P2-9: the page keeps fills in localStorage (no server, no token),
+            // so its export is the only bridge into the real book. Importing it
+            // keeps one source of truth — SQLite — for stats, settle and export.
+            let file = rest
+                .iter()
+                .find_map(|a| a.strip_prefix("--file="))
+                .map(str::to_string)
+                .or_else(|| {
+                    rest.iter()
+                        .position(|a| a == "--file")
+                        .and_then(|i| rest.get(i + 1).cloned())
+                })
+                .or_else(|| rest.first().filter(|a| !a.starts_with("--")).cloned())
+                .ok_or("tailpick-import-fills requires --file=<csv>")?;
+            let raw = std::fs::read_to_string(&file)?;
+            let rows = parse_fills_csv(&raw)?;
+            let db = Database::open(&path)?;
+            db.ensure_schema()?;
+            let signals = db.list_tailpick_signals()?;
+            let by_id: std::collections::HashMap<i64, &stocknote_db::TailpickSignal> =
+                signals.iter().map(|s| (s.0, s)).collect();
+            let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+            let mut applied = 0usize;
+            let mut skipped: Vec<String> = Vec::new();
+            for (id, buy, sell, shares) in rows {
+                let Some(sig) = by_id.get(&id) else {
+                    skipped.push(format!("#{id} 库里没有这条信号"));
+                    continue;
+                };
+                if sell.is_some() && buy.is_none() {
+                    skipped.push(format!("#{id} 填了卖出价但没有买入价"));
+                    continue;
+                }
+                let qty = shares.unwrap_or(sig.13 as f64);
+                // Signal is acted on the day it fires; a sell can only be today
+                // or later, so clamp both to keep add_tailpick_fill's ordering
+                // check satisfied.
+                let buy_date = if sig.1.as_str() <= today.as_str() {
+                    sig.1.clone()
+                } else {
+                    today.clone()
+                };
+                db.clear_tailpick_fills(id)?;
+                if let Some(b) = buy {
+                    db.add_tailpick_fill(id, "buy", b, qty, &buy_date)?;
+                }
+                if let Some(sl) = sell {
+                    db.add_tailpick_fill(id, "sell", sl, qty, &today)?;
+                }
+                applied += 1;
+            }
+            if applied == 0 && skipped.is_empty() {
+                println!("OK: 文件里没有填过买入/卖出价，什么都没改");
+            } else {
+                println!("OK: {applied} signal(s) updated from {file}");
+            }
+            for s in skipped {
+                println!("  skip: {s}");
+            }
+        }
         "serve" => {
             let mut port = 8765u16;
             let mut it = rest.iter();
@@ -863,5 +987,26 @@ mod tests {
     fn help_exits_cleanly() {
         assert!(run_with_args(vec!["help".to_string()]).is_ok());
         assert!(run_with_args(vec!["-h".to_string()]).is_ok());
+    }
+
+    #[test]
+    fn fills_csv_is_parsed_with_bom_quotes_and_blanks() {
+        let text = "\u{feff}编号,代码,名称,信号价,买入价,卖出价,盈亏%,股数\n\
+                    1,000521,长虹美菱,77.00,77.20,,,2200\n\
+                    2,\"000568\",\"泸州,老窖\",88.10,88.10,85.50,-2.95,100\n\
+                    3,000536,华映科技,4.20,,,,\n\
+                    4,999999,坏行,1.00,abc,,,0\n";
+        let rows = parse_fills_csv(text).expect("parses");
+        // Row 3 has no prices and row 4's price is not a number: both drop out.
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], (1, Some(77.2), None, Some(2200.0)));
+        assert_eq!(rows[1].0, 2);
+        assert_eq!(rows[1].1, Some(88.1));
+        assert_eq!(rows[1].2, Some(85.5));
+    }
+
+    #[test]
+    fn fills_csv_without_an_id_column_is_rejected() {
+        assert!(parse_fills_csv("代码,买入价\n000521,77\n").is_err());
     }
 }

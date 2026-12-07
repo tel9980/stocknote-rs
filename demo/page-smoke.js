@@ -119,6 +119,13 @@ check(
   // refuse to present picks in that state.
   check('degraded run suppresses the pick table', /if\(d\.degraded===true\)\{[\s\S]{0,500}?本次不给出选股结果/.test(html));
 
+  // health.json is the only way a silent 14:30 failure differs from "no signal
+  // today" — if the page stops reading it, failures go back to being invisible.
+  check('page reads health.json', /health\.json/.test(html) && /healthNote/.test(html));
+  check('health note has its own timeout', /fetchJson\(u,4000\)/.test(html));
+  // The browser export is the input surface; the CLI importer is the sink.
+  check('page documents the fills import command', /tailpick-import-fills --file/.test(html));
+
   console.log(failed ? `\n❌ page smoke FAILED (${failed})` : '\n✅ page smoke PASSED');
   process.exit(failed ? 1 : 0);
 })();

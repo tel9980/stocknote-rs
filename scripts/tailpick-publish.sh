@@ -15,6 +15,54 @@ DB="${TAILPICK_DB:-/workspace/stocknote-rs/data/tailpick.db}"
 LOCK=/tmp/tailpick-publish.lock
 
 mkdir -p "$(dirname "$DB")"
+
+# --- health reporting -------------------------------------------------------
+# Every run, successful or not, leaves out/health.json in signal-data. Without
+# it a silent 14:30 failure looks identical to "no signal today": the page just
+# shows yesterday's file and nobody knows whether the job even ran.
+ensure_clone() {
+  if [ ! -d "$DATA/.git" ]; then
+    rm -rf "$DATA"
+    git clone --depth 1 -q https://github.com/tel9980/signal-data.git "$DATA" || return 1
+  fi
+}
+
+health_json() { # status stage message
+  python3 - "$1" "$2" "$3" "${4:-}" <<'HEALTH'
+import json, sys, datetime
+status, stage, message, extra = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+now = datetime.datetime.now().astimezone()
+rec = {
+    "updated": now.isoformat(timespec="seconds"),
+    "date": now.strftime("%Y-%m-%d"),
+    "status": status,
+    "stage": stage,
+    "message": message,
+}
+if extra:
+    try:
+        rec.update(json.load(open(extra)))
+    except Exception:
+        pass
+print(json.dumps(rec, ensure_ascii=False, indent=2))
+HEALTH
+}
+
+push_health() { # status stage message
+  ensure_clone || { echo "NOTE: health 上报失败（clone 失败）"; return 0; }
+  health_json "$1" "$2" "$3" "${4:-}" > "$DATA/out/health.json"
+  (
+    cd "$DATA" || exit 0
+    git config user.name  "tailpick-bot"
+    git config user.email "tailpick-bot@users.noreply.github.com"
+    git add out/health.json
+    git diff --cached --quiet && exit 0
+    git commit -q -m "chore: 尾盘选股 health $1 @ $(date +%H:%M)"
+    git push -q origin main
+  ) || echo "NOTE: health 上报推送失败（不影响主流程）"
+  return 0
+}
+
 # P2-11: one publish at a time; a second 14:30 trigger must not race the clone.
 exec 9>"$LOCK"
 if ! flock -n 9; then
@@ -105,24 +153,25 @@ JSONGATE
 if [ -n "$GATE_MSG" ]; then
   echo "SKIP: 数据不完整，保留上一版信号 — $GATE_MSG"
   cp /tmp/tailpick.json "/tmp/tailpick.rejected.$(date +%Y%m%d%H%M%S).json"
+  push_health "skip" "gate" "$GATE_MSG" /tmp/tailpick.json
   exit 0
 fi
 
 # 2) 推送到 signal-data 的 out/tailpick.json（浅克隆，只改这一个文件）
-rm -rf "$DATA"
-git clone --depth 1 -q https://github.com/tel9980/signal-data.git "$DATA"
+ensure_clone || { echo "ERROR: clone failed" >&2; exit 1; }
 cp /tmp/tailpick.json "$DATA/out/tailpick.json"
+health_json "ok" "publish" "" /tmp/tailpick.json > "$DATA/out/health.json"
 cd "$DATA"
 git config user.name  "tailpick-bot"
 git config user.email "tailpick-bot@users.noreply.github.com"
-if ! git diff --quiet -- out/tailpick.json; then
-  git add out/tailpick.json
+git add out/tailpick.json out/health.json
+if ! git diff --cached --quiet; then
   git commit -q -m "chore: 尾盘选股信号 $(date +%F\ %H:%M)"
   if ! git push -q origin main; then
     echo "ERROR: tailpick.json push failed" >&2
     exit 1
   fi
-  echo "OK: tailpick.json pushed to signal-data"
+  echo "OK: tailpick.json + health.json pushed to signal-data"
 else
   echo "OK: tailpick.json unchanged, skip push"
 fi

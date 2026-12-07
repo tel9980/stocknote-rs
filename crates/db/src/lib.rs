@@ -697,6 +697,22 @@ impl Database {
         Ok(self.conn.last_insert_rowid())
     }
 
+    /// tailpick: drop every recorded fill for one signal.
+    ///
+    /// CSV re-import has to be idempotent — importing the same browser export
+    /// twice must not double the position — so the importer clears first.
+    pub fn clear_tailpick_fills(&self, signal_id: i64) -> Result<usize> {
+        let n = self.conn.execute(
+            "DELETE FROM tailpick_fills WHERE signal_id=?1",
+            params![signal_id],
+        )?;
+        self.conn.execute(
+            "UPDATE tailpick_signals SET status='signal' WHERE id=?1",
+            params![signal_id],
+        )?;
+        Ok(n)
+    }
+
     /// tailpick: latest fills per signal, used by the JSON renderer and stats.
     pub fn tailpick_fills_for(&self, signal_id: i64) -> Result<Vec<(String, f64, f64, String)>> {
         let mut st = self.conn.prepare(

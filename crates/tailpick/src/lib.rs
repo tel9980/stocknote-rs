@@ -5,8 +5,13 @@ use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-pub const SIGNAL_BASE: &str = "https://ag.1211.cc.cd/sig/";
-pub const GITHUB_RAW_BASE: &str = "https://raw.githubusercontent.com/tel9980/signal-data/main/out/";
+mod backtest;
+mod kline;
+mod net;
+
+pub use backtest::*;
+pub use kline::*;
+pub use net::*;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct IndexItem {
@@ -452,111 +457,6 @@ pub struct PendingSell {
     pub name: String,
     pub buy_price: f64,
     pub buy_date: String,
-}
-
-/// Resolve a usable curl: prefer PATH, then the in-repo shim (survives /tmp cleanup).
-pub fn curl_bin() -> String {
-    let candidates = ["curl", "/workspace/stocknote-rs/scripts/curl"];
-    for c in candidates {
-        if let Ok(out) = std::process::Command::new(c).arg("--version").output() {
-            if out.status.success() {
-                return c.to_string();
-            }
-        }
-    }
-    "curl".into()
-}
-
-/// HTTP GET via curl subprocess — mirrors crates/quote, no new dependency.
-pub fn http_get(url: &str) -> Result<String, String> {
-    let bytes = http_get_bytes(url)?;
-    String::from_utf8(bytes).map_err(|e| format!("curl non-utf8: {e}"))
-}
-
-/// Raw bytes, for endpoints that answer in GBK (Sina's board feed does).
-pub fn http_get_bytes(url: &str) -> Result<Vec<u8>, String> {
-    let out = std::process::Command::new(curl_bin())
-        .args(["-fsSL", "--max-time", "20", url])
-        .output()
-        .map_err(|e| format!("curl failed: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "curl HTTP failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    if out.stdout.is_empty() {
-        return Err(format!("curl empty body: {url}"));
-    }
-    Ok(out.stdout)
-}
-
-/// Fetch a JSON file from signal-data (primary) with GitHub raw fallback.
-/// Resolve a signal-data file name to its two mirror URLs.
-///
-/// Callers pass "px.json"; the original code appended ".json" unconditionally,
-/// so every snapshot request went to "px.json.json" and 404'd. That silently
-/// disabled the whole snapshot fallback (boards, indices, breadth, stats) and
-/// made every run look stale.
-pub fn signal_urls(name: &str) -> (String, String) {
-    let file = if name.ends_with(".json") {
-        name.to_string()
-    } else {
-        format!("{name}.json")
-    };
-    (
-        format!("{SIGNAL_BASE}{file}"),
-        format!("{GITHUB_RAW_BASE}{file}"),
-    )
-}
-
-pub fn fetch_json(name: &str) -> Result<serde_json::Value, String> {
-    let (primary, fallback) = signal_urls(name);
-    // The CDN occasionally answers 200 with an empty body; an empty body used
-    // to short-circuit the fallback and mark the whole run stale, which blocked
-    // publishing. Retry once, then try the other mirror.
-    let mut last = String::new();
-    for attempt in 0..2 {
-        if attempt > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(400));
-        }
-        for url in [&primary, &fallback] {
-            match http_get(url) {
-                Ok(t) if !t.trim().is_empty() => {
-                    return serde_json::from_str(&t).map_err(|e| format!("parse {name}: {e}"))
-                }
-                Ok(_) => last = format!("empty body from {url}"),
-                Err(e) => last = e,
-            }
-        }
-    }
-    Err(format!("fetch {name}: {last}"))
-}
-
-/// Parse Tencent qfqday array: [date, open, close, high, low, volume].
-/// Returns review Bar (o,h,l,c,v). Also accepts [date,o,h,l,c,v] (sig/kline shape).
-pub fn parse_kline_bars(arr: &[serde_json::Value], prefer_qfq: bool) -> Vec<stocknote_review::Bar> {
-    arr.iter()
-        .filter_map(|row| {
-            let a = row.as_array()?;
-            if a.len() < 6 {
-                return None;
-            }
-            let s = |i: usize| {
-                let v = a.get(i)?;
-                v.as_f64().or_else(|| v.as_str()?.parse::<f64>().ok())
-            };
-            let d = a.first()?.as_str()?.to_string();
-            let (o, h, l, c, v) = if prefer_qfq {
-                // Tencent: [date, open, close, high, low, volume]
-                (s(1)?, s(3)?, s(4)?, s(2)?, s(5)?)
-            } else {
-                // sig/kline: [date, open, high, low, close, volume]
-                (s(1)?, s(2)?, s(3)?, s(4)?, s(5)?)
-            };
-            Some(stocknote_review::Bar { d, o, h, l, c, v })
-        })
-        .collect()
 }
 
 /// Pick top N stocks from the given sectors using the golden-gated review engine.
@@ -1041,291 +941,6 @@ pub fn parse_local_limitups(v: &serde_json::Value) -> std::collections::HashSet<
     out
 }
 
-/// A stock that stopped trading still has bars — just old ones. Running MA/RSI
-/// on a stale window produces a confident-looking score for a stock nobody can
-/// buy, so anything whose last bar is more than `max_gap` calendar days before
-/// the analysis date is skipped.
-pub fn bars_are_stale(bars: &[stocknote_review::Bar], today: &str, max_gap: i64) -> bool {
-    let Some(last) = bars.last() else { return true };
-    let (Ok(l), Ok(t)) = (
-        chrono::NaiveDate::parse_from_str(&last.d, "%Y-%m-%d"),
-        chrono::NaiveDate::parse_from_str(today, "%Y-%m-%d"),
-    ) else {
-        // Unparseable dates are not trustworthy either.
-        return true;
-    };
-    (t - l).num_days() > max_gap
-}
-
-/// A >30% close-to-close move is not a limit move on any A-share board; it is an
-/// ex-rights gap or a data error. Either way the bar series cannot be compared
-/// across the gap, so the code is skipped rather than silently mis-scored.
-pub fn has_price_jump(bars: &[stocknote_review::Bar], threshold: f64) -> bool {
-    bars.windows(2).any(|w| {
-        let (a, b) = (w[0].c, w[1].c);
-        a > 0.0 && b > 0.0 && (b / a - 1.0).abs() > threshold
-    })
-}
-
-/// Bars good enough to score: long enough, not stale, no unexplained gap.
-pub fn bars_are_usable(bars: &[stocknote_review::Bar], today: &str) -> bool {
-    !bars_are_stale(bars, today, STALE_BAR_DAYS) && !has_price_jump(bars, MAX_DAILY_MOVE)
-}
-
-/// Calendar-day gap after which a code is treated as suspended.
-pub const STALE_BAR_DAYS: i64 = 10;
-/// Close-to-close move treated as an ex-rights gap rather than a limit move.
-pub const MAX_DAILY_MOVE: f64 = 0.30;
-
-pub fn fetch_stock_bars(code: &str) -> Option<Vec<stocknote_review::Bar>> {
-    let sym = format!("{}{}", market_prefix(code), code);
-    let urls = [
-        format!("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={sym},day,,,250,qfq"),
-        format!("https://web.ifzq.gtimg.cn/appstock/app/kline/kline?param={sym},day,,,250"),
-    ];
-    urls.iter().find_map(|kurl| {
-        http_get(kurl)
-            .ok()
-            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-            .and_then(|v| {
-                v.get("data")
-                    .and_then(|d| d.get(&sym))
-                    .and_then(|s| s.get("qfqday").or_else(|| s.get("day")))
-                    .and_then(|a| a.as_array())
-                    .map(|a| parse_kline_bars(a, true))
-            })
-            .filter(|b| !b.is_empty())
-    })
-}
-
-/// Date-bounded fetch for backfills: keep only bars on or before `end` so a
-/// rerun of 2026-12-07 scores that close, not today's.
-pub fn fetch_stock_bars_until(code: &str, end: &str) -> Option<Vec<stocknote_review::Bar>> {
-    let bars = fetch_stock_bars(code)?;
-    let cut: Vec<_> = bars.into_iter().filter(|b| b.d.as_str() <= end).collect();
-    if cut.len() >= 61 {
-        Some(cut)
-    } else {
-        None
-    }
-}
-
-/// Backtest result: fee-adjusted closed trades plus a simple max drawdown.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct BacktestResult {
-    pub codes: Vec<String>,
-    pub from: String,
-    pub to: String,
-    pub trades: Vec<ClosedTrade>,
-    pub stats: Stats,
-    pub max_drawdown_pct: f64,
-    /// P1-5: win rate / profit factor split by the strategy that fired, so it
-    /// is possible to see which of s1..s4 actually earns its keep.
-    pub by_strategy: Vec<(String, Stats)>,
-    /// Trades the fill model refused (limit-up buy, limit-down sell).
-    pub skipped_unfillable: usize,
-}
-
-/// Walk forward over historical daily bars with the same golden-gated engine.
-/// A signal is entered at that day's close and exited at the next day's close;
-/// from/to filter on the exit date.
-/// P1-3: one-way slippage applied to every backtest fill. A close-price fill
-/// assumes you get the last print exactly; in practice you cross the spread.
-pub const SLIPPAGE: f64 = 0.001;
-
-/// Daily price-limit percentage for a code, by board.
-pub fn price_limit_pct(code: &str) -> f64 {
-    let c = code.trim();
-    if c.starts_with("300") || c.starts_with("301") || c.starts_with("688") || c.starts_with("689")
-    {
-        20.0
-    } else if c.starts_with('8') || c.starts_with('4') || c.starts_with("92") {
-        30.0
-    } else {
-        10.0
-    }
-}
-
-/// Next-day truth for every signal that has none yet.
-///
-/// The strategy is "buy at 14:30, sell the next session", so the only honest
-/// score is what the next bar actually did. Manual fills answer a different
-/// question (what *you* did), and an unfilled signal would otherwise vanish
-/// from the stats — which is how a losing strategy can look like it has no
-/// record at all.
-pub fn settle_signals(db: &stocknote_db::Database) -> Result<usize, String> {
-    settle_with(db, fetch_stock_bars)
-}
-
-/// Same as [`settle_signals`] but with an injectable bar source, so the
-/// settlement logic can be tested without touching the network.
-pub fn settle_with<F>(db: &stocknote_db::Database, bars_of: F) -> Result<usize, String>
-where
-    F: Fn(&str) -> Option<Vec<stocknote_review::Bar>>,
-{
-    let pending = db.tailpick_unsettled().map_err(|e| e.to_string())?;
-    if pending.is_empty() {
-        return Ok(0);
-    }
-    let mut by_code: HashMap<String, Vec<(i64, String, f64)>> = HashMap::new();
-    for (id, date, code, price) in pending {
-        by_code.entry(code).or_default().push((id, date, price));
-    }
-    let mut done = 0usize;
-    for (code, items) in by_code {
-        let Some(bars) = bars_of(&code) else {
-            continue;
-        };
-        for (id, date, price) in items {
-            // First bar strictly after the signal date = the session we exit in.
-            let Some(exit) = bars.iter().find(|b| b.d.as_str() > date.as_str()) else {
-                continue; // signal is today; nothing to settle yet
-            };
-            if price <= 0.0 {
-                continue;
-            }
-            // Same cost model as the backtest, otherwise the scoreboard would
-            // flatter itself against the very thing it is meant to verify.
-            let pnl = net_return_pct(price, exit.c);
-            db.insert_tailpick_settle(id, &exit.d, exit.o, exit.h, exit.l, exit.c, pnl)
-                .map_err(|e| e.to_string())?;
-            done += 1;
-        }
-    }
-    Ok(done)
-}
-
-pub fn run_backtest(codes: &[String], from: &str, to: &str) -> BacktestResult {
-    let cfg = stocknote_review::Config {
-        s1: true,
-        s2: true,
-        s3: true,
-        s4: true,
-        vol_ratio: 0.9,
-        rsi_low: 20.0,
-        rsi_high: 75.0,
-        atr_max: 8.0,
-    };
-    let mut trades: Vec<ClosedTrade> = Vec::new();
-    let mut tags: Vec<Vec<String>> = Vec::new();
-    let mut skipped_unfillable = 0usize;
-
-    let bt_names = fetch_names_map();
-    for code in codes {
-        let nm = bt_names.get(code).map(String::as_str).unwrap_or("");
-        if !is_tradable(code, nm) {
-            continue;
-        }
-        let Some(bars) = fetch_stock_bars(code) else {
-            continue;
-        };
-        if !bars_are_usable(&bars, to) {
-            continue;
-        }
-        let limit = price_limit_pct(code);
-        for i in 61..bars.len().saturating_sub(1) {
-            let exit = &bars[i + 1];
-            if exit.d.as_str() < from || exit.d.as_str() > to {
-                continue;
-            }
-            let st = stocknote_review::Stock {
-                code: code.clone(),
-                name: String::new(),
-                market: String::new(),
-                bars: bars[..=i].to_vec(),
-            };
-            let Some(row) = stocknote_review::analyze(&st, &cfg) else {
-                continue;
-            };
-            if row.sig.is_empty() {
-                continue;
-            }
-            // P1-3: you cannot buy into a sealed limit-up close, and you cannot
-            // sell into a sealed limit-down close. Counting those as fills is
-            // what makes naive backtests look far better than reality.
-            let entry_chg = pct_change(bars[i - 1].c, bars[i].c);
-            if entry_chg >= limit - 0.2 {
-                skipped_unfillable += 1;
-                continue;
-            }
-            let exit_chg = pct_change(bars[i].c, exit.c);
-            if exit_chg <= -(limit - 0.2) {
-                skipped_unfillable += 1;
-                continue;
-            }
-            tags.push(row.sig.iter().map(|s| s.to_string()).collect());
-            trades.push(ClosedTrade {
-                signal_id: -1,
-                code: code.clone(),
-                name: row.name.clone(),
-                buy_price: bars[i].c * (1.0 + SLIPPAGE),
-                sell_price: exit.c * (1.0 - SLIPPAGE),
-                close_date: exit.d.clone(),
-            });
-        }
-    }
-
-    // Sort trades and their strategy tags together.
-    let mut order: Vec<usize> = (0..trades.len()).collect();
-    order.sort_by(|a, b| trades[*a].close_date.cmp(&trades[*b].close_date));
-    let trades: Vec<ClosedTrade> = order.iter().map(|i| trades[*i].clone()).collect();
-    let tags: Vec<Vec<String>> = order.iter().map(|i| tags[*i].clone()).collect();
-
-    let returns: Vec<f64> = trades
-        .iter()
-        .map(|t| net_return_pct(t.buy_price, t.sell_price))
-        .collect();
-    let stats = compute_stats("backtest", &returns);
-
-    // P1-5: attribute each trade to every strategy that fired.
-    let mut by_strategy: Vec<(String, Stats)> = Vec::new();
-    for key in ["s1", "s2", "s3", "s4"] {
-        let sub: Vec<f64> = returns
-            .iter()
-            .zip(tags.iter())
-            .filter(|(_, t)| t.iter().any(|x| x == key))
-            .map(|(r, _)| *r)
-            .collect();
-        if sub.is_empty() {
-            continue;
-        }
-        let label = match key {
-            "s1" => "s1 多头排列",
-            "s2" => "s2 回踩MA20",
-            "s3" => "s3 放量突破",
-            _ => "s4 超跌反弹",
-        };
-        by_strategy.push((label.to_string(), compute_stats("backtest", &sub)));
-    }
-
-    let mut equity: f64 = 0.0;
-    let mut peak: f64 = 0.0;
-    let mut max_dd: f64 = 0.0;
-    for r in &returns {
-        equity += r;
-        peak = peak.max(equity);
-        max_dd = max_dd.min(equity - peak);
-    }
-    BacktestResult {
-        codes: codes.to_vec(),
-        from: from.into(),
-        to: to.into(),
-        trades,
-        stats,
-        max_drawdown_pct: max_dd,
-        by_strategy,
-        skipped_unfillable,
-    }
-}
-
-fn pct_change(prev: f64, now: f64) -> f64 {
-    if prev.abs() < 1e-9 {
-        0.0
-    } else {
-        (now - prev) / prev * 100.0
-    }
-}
-
 /// 14:30 实时指数涨跌：腾讯 qt.gtimg.cn（GBK）。字段 [3]=现价 [4]=昨收。
 /// 失败时返回 Err，run_analysis 会退回 signal-data 的 indices.json 快照。
 pub fn fetch_live_indices() -> Result<Vec<(String, f64)>, String> {
@@ -1779,6 +1394,10 @@ pub fn today_iso() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backtest::pct_change;
+    use crate::kline::{
+        cache_payload, in_trading_window, last_weekday_on_or_before, parse_cache_payload,
+    };
 
     #[test]
     fn gate_blocks_big_drop() {
@@ -2059,6 +1678,56 @@ mod tests {
         // Idempotent: a second run has nothing left to do.
         assert_eq!(settle_with(&db, |_| None).unwrap(), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kline_cache_is_reused_after_close_but_expires_intraday() {
+        use chrono::TimeZone;
+        let bars: Vec<stocknote_review::Bar> = (0..61)
+            .map(|i| stocknote_review::Bar {
+                d: format!("2026-12-{:02}", i % 28 + 1),
+                o: 1.0,
+                h: 1.0,
+                l: 1.0,
+                c: 1.0,
+                v: 1.0,
+            })
+            .collect();
+        let mut sorted = bars.clone();
+        sorted.sort_by(|a, b| a.d.cmp(&b.d));
+        let payload = cache_payload(&sorted, 0).to_string();
+        // Wednesday 20:00 — closed, so a cache written hours ago still counts.
+        let evening = chrono::Local
+            .with_ymd_and_hms(2026, 12, 9, 20, 0, 0)
+            .unwrap();
+        let got = parse_cache_payload(&payload, &evening).expect("cache hit after close");
+        assert_eq!(got.len(), 61);
+        // Wednesday 10:30 — the session is live, so an old read is not trusted.
+        let intraday = chrono::Local
+            .with_ymd_and_hms(2026, 12, 9, 10, 30, 0)
+            .unwrap();
+        assert!(parse_cache_payload(&payload, &intraday).is_none());
+    }
+
+    #[test]
+    fn trading_window_and_last_weekday_helpers() {
+        use chrono::TimeZone;
+        let at =
+            |m: u32, d: u32, h: u32| chrono::Local.with_ymd_and_hms(2026, m, d, h, 0, 0).unwrap();
+        // Wednesday 2026-12-09.
+        assert!(in_trading_window(&at(12, 9, 10))); // 10:00 → live
+        assert!(!in_trading_window(&at(12, 9, 8))); // 08:00 → before open
+        assert!(!in_trading_window(&at(12, 9, 16))); // 16:00 → after close
+        assert!(!in_trading_window(&at(12, 13, 10))); // Sunday → closed
+                                                      // Sunday rolls back to Friday the 11th.
+        assert_eq!(
+            last_weekday_on_or_before(at(12, 13, 10).date_naive()).to_string(),
+            "2026-12-11"
+        );
+        assert_eq!(
+            last_weekday_on_or_before(at(12, 9, 10).date_naive()).to_string(),
+            "2026-12-09"
+        );
     }
 
     #[test]
