@@ -484,6 +484,41 @@ fn run_with_args(args: Vec<String>) -> R {
                 .iter()
                 .find_map(|a| a.strip_prefix("--to="))
                 .unwrap_or("2100-12-31");
+            if rest.iter().any(|a| a == "--grid") {
+                // Sensitivity first: a point estimate nobody stress-tested is a
+                // rumour with decimals.
+                let rows = stocknote_tailpick::run_sensitivity(&codes, from, to);
+                println!(
+                    "SENSITIVITY codes={} from={} to={}",
+                    codes.join(","),
+                    from,
+                    to
+                );
+                let mut cur = String::new();
+                for r in &rows {
+                    if r.param != cur {
+                        println!(
+                            "  {:<10} {:>7} {:>8} {:>9} {:>10} {:>10}",
+                            r.param, "value", "trades", "Δtrades", "win_rate", "avg_return"
+                        );
+                        cur = r.param.clone();
+                    }
+                    println!(
+                        "  {:<10} {:>7.2} {:>8} {:>+9} {:>9.1}% {:>+9.2}%{}",
+                        "",
+                        r.value,
+                        r.trades,
+                        r.trade_delta,
+                        r.win_rate,
+                        r.avg_return,
+                        if r.is_baseline { "  <- 当前" } else { "" }
+                    );
+                }
+                for line in stocknote_tailpick::sensitivity_verdict(&rows) {
+                    println!("  {line}");
+                }
+                return Ok(());
+            }
             let res = stocknote_tailpick::run_backtest(&codes, from, to);
             println!("BACKTEST codes={} from={} to={} trades={} wins={} losses={} win_rate={:.1}% profit_factor={:.2} avg_return={:+.2}% max_drawdown={:.2}%",
                 res.codes.join(","), res.from, res.to, res.stats.trades, res.stats.wins, res.stats.losses,

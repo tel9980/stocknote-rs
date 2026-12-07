@@ -73,6 +73,8 @@ stocknote tailpick-export --db /tmp/tailpick.db --format=csv --out /tmp/picks.cs
 stocknote tailpick-export --db /tmp/tailpick.db --format=ledger --out /tmp/entries.json
 # 把网页里填的成交价并进库（重复导入不会重复记账）
 stocknote tailpick-import-fills --file 成交记录_2026-12-07.csv --db /tmp/tailpick.db
+# 参数敏感性：一次只动一个阈值，看结论会不会翻
+stocknote tailpick-backtest --codes=600600,600406,... --from=2026-01-01 --to=2026-12-05 --grid
 # 数据库快照（VACUUM INTO，WAL 下唯一一致的拷贝方式）
 stocknote backup --db /tmp/tailpick.db --out /tmp/tailpick-bak.db
 # 14:55 复核价：14:30 的信号到真下单时可能已经跑了，先看漂移再决定追不追
@@ -80,6 +82,8 @@ stocknote tailpick-check --db /tmp/tailpick.db --out /tmp/tailpick-check.json
 ```
 
 - 盈亏口径：**净收益 = (卖出/买入 - 1 - 双边万2.5佣金 - 卖出千1印花税) × 100%**；月末/年终按**卖出平仓日**归期。页面上统计直接来自本地 DB 的真实成交，不再写死为 0。`tailpick-show` 对未平仓信号用腾讯实时现价算浮盈，触及 -4% 止损价打 `STOP` 标记。
+- 回测用**后复权**，实盘用前复权。前复权锚定最新价，每次除权都把整段历史重新缩放，同一个窗口 6 月跑和 12 月跑结果不同，你没法判断是策略变了还是数据变了；后复权锚定上市价，一根 K 线的数值一旦产生就永不改变。指标不受影响——两条序列只差一个常数比例，MA/RSI/ATR% 完全一致。K 线缓存也按复权方式分文件（`<code>.qfq.json` / `<code>.hfq.json`），否则一次实盘预热就会把前复权价塞进回测的缓存。
+- 参数敏感性（`--grid`）：一次只动一个阈值（vol_ratio / rsi_low / rsi_high / atr_max），其余保持实盘值，看胜率和净收益会不会翻符号。**不做多参数网格寻优**——那是把过拟合包装成发现。判定规则很硬：一个参数只有在扫描区间内让结论翻符号才算「吃紧」，全程同号说明这个数字是安慰剂。
 - 每日快照：`tailpick_settles` 只存在本地库，文件丢了记分板就没了。发布脚本每次运行先 `stocknote backup` 到 `data/backups/tailpick-YYYYMMDD.db`，保留最近 7 份。用 `VACUUM INTO` 而不是 `cp`——WAL 模式下直接拷文件可能拿到写了一半的页。
 - 基本面排雷（`tailpick-blacklist`）：K 线看不出「今晚公告首亏」「明天解禁 30% 流通盘」这类事，但隔夜持有会实打实吃到。清单来自东财公开数据中心的两个报表（`RPT_PUBLIC_OP_NEWPREDICT` 业绩预告、`RPT_LIFT_STAGE` 限售解禁），**判定在 Rust 里做**：只认 `首亏/续亏`（硬排除）与 `预减/增亏`（只提示），业绩预告只取近 30 天内公告的（更早的已被price in），解禁取未来 7 天内且占比 ≥3% 流通盘的。为什么不走妙想那种自然语言取数：查「预亏」会连「减亏」（其实是改善）一起返回，语义不可靠；而这两个报表接口是本机可达的确定性 JSON。结果写 `out/blacklist.json`；`tailpick.json` 里带 `blacklisted` 字段，页面在选股表上方分两档列出「已排除」和「仅提示」的票与原因——不显示就等于暗箱操作。今天实测 26 只（全是解禁），当天候选池无命中。
 - 复核价（14:55）：信号 14:30 生成、14:50-15:00 才下单，中间半小时的价差决定了「追不追」。`tailpick-check` 用最新价重报一次，`drift = (复核价 - 信号价)/信号价`，超过 **±1.5%** 标为 `chase`（已涨，追高风险大）或 `fade`（已跌，走弱可放弃），结果写 `out/tailpick-check.json`，页面在「复核价」列显示并标红。定时任务 `scripts/tailpick-publish.sh --check` 每交易日 14:55 跑；它只写这一个文件，不改信号、不改库。
@@ -179,3 +183,17 @@ stocknote serve --db /tmp/demo.db --port 8765
 - [x] 尾盘选股 tailpick（闸门/Top3 板块/Top3 个股/手动成交/月末年终统计 + fp 展示 Tab）
 - [x] 行情 HTTP 拉取（CLI `quote` 子命令，curl 子进程 + GBK 解码 + TTL 缓存）
 - [ ] Tauri 2 桌面壳（可选；当前 Web shell 已覆盖主要浏览场景）
+
+## 回测说了什么（2026-12-07 实测，12 只样本，2026 全年）
+
+```
+908 笔 · 胜率 35.5% · 净 -0.40%/笔
+vol_ratio  0.9→1.5  : -0.40% ~ -0.42%   （成交 908→816）
+rsi_low    20→40    : -0.40% ~ -0.40%
+rsi_high   65→75    : -0.37% ~ -0.40%
+atr_max    3.5→8.0  : -0.39% ~ -0.40%
+```
+
+单边成本约 0.35%（佣金 0.025%×2 + 印花税 0.1% + 滑点 0.1%×2），也就是说**毛边际约等于零，净收益是负的**，而四个阈值无论怎么调都在 -0.4% 附近晃——这不是参数没调好，是这套 s1/s2/s4 组合本身没有可提取的边际。
+
+结论记录在这里，而不是靠调参把它藏起来。要动的话，方向是换信号（而不是换阈值），或者把持有期从「次日卖出」拉长再验证。

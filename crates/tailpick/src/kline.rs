@@ -141,11 +141,14 @@ pub(crate) fn last_weekday_on_or_before(d: chrono::NaiveDate) -> chrono::NaiveDa
     cur
 }
 
-pub(crate) fn load_cached_bars(code: &str) -> Option<Vec<stocknote_review::Bar>> {
+/// Cached series are keyed by adjustment too: qfq and hfq are different
+/// numbers for the same bar, so sharing one file would silently swap the
+/// price basis between a live run and a backtest.
+pub(crate) fn load_cached_bars_for(code: &str, tag: &str) -> Option<Vec<stocknote_review::Bar>> {
     if cache_disabled() {
         return None;
     }
-    let path = cache_dir().join(format!("{code}.json"));
+    let path = cache_dir().join(format!("{code}.{tag}.json"));
     let text = std::fs::read_to_string(path).ok()?;
     parse_cache_payload(&text, &chrono::Local::now())
 }
@@ -207,7 +210,7 @@ pub(crate) fn cache_payload(bars: &[stocknote_review::Bar], fetched_at: i64) -> 
     })
 }
 
-pub(crate) fn store_cached_bars(code: &str, bars: &[stocknote_review::Bar]) {
+pub(crate) fn store_cached_bars_for(code: &str, tag: &str, bars: &[stocknote_review::Bar]) {
     if cache_disabled() || bars.is_empty() {
         return;
     }
@@ -218,25 +221,58 @@ pub(crate) fn store_cached_bars(code: &str, bars: &[stocknote_review::Bar]) {
     let payload = cache_payload(bars, chrono::Local::now().timestamp());
     // Atomic-ish: write a sibling then rename, so a killed run never leaves a
     // half-written cache that parses into a short bar series.
-    let tmp = dir.join(format!("{code}.json.tmp"));
+    let tmp = dir.join(format!("{code}.{tag}.json.tmp"));
     if std::fs::write(&tmp, payload.to_string()).is_ok() {
-        let _ = std::fs::rename(&tmp, dir.join(format!("{code}.json")));
+        let _ = std::fs::rename(&tmp, dir.join(format!("{code}.{tag}.json")));
+    }
+}
+
+/// Which price basis to read the history in.
+///
+/// 前复权 anchors at the latest price, so every new dividend or split rescales
+/// the whole past: a backtest run in June and rerun in December over the same
+/// window returns different numbers, and nobody can tell whether the strategy
+/// changed or the data did. 后复权 anchors at the listing price, so historical
+/// bars never move — that is what a backtest has to use.
+///
+/// The live path keeps 前复权 because it must report the price the user will
+/// actually pay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Adjust {
+    Qfq,
+    Hfq,
+}
+
+impl Adjust {
+    fn tag(self) -> &'static str {
+        match self {
+            Adjust::Qfq => "qfq",
+            Adjust::Hfq => "hfq",
+        }
     }
 }
 
 pub fn fetch_stock_bars(code: &str) -> Option<Vec<stocknote_review::Bar>> {
-    if let Some(bars) = load_cached_bars(code) {
+    fetch_stock_bars_adjusted(code, Adjust::Qfq)
+}
+
+pub fn fetch_stock_bars_adjusted(code: &str, adjust: Adjust) -> Option<Vec<stocknote_review::Bar>> {
+    if let Some(bars) = load_cached_bars_for(code, adjust.tag()) {
         return Some(bars);
     }
-    let bars = fetch_remote_bars(code)?;
-    store_cached_bars(code, &bars);
+    let bars = fetch_remote_bars_with(code, adjust)?;
+    store_cached_bars_for(code, adjust.tag(), &bars);
     Some(bars)
 }
 
-pub(crate) fn fetch_remote_bars(code: &str) -> Option<Vec<stocknote_review::Bar>> {
+pub(crate) fn fetch_remote_bars_with(
+    code: &str,
+    adjust: Adjust,
+) -> Option<Vec<stocknote_review::Bar>> {
     let sym = format!("{}{}", market_prefix(code), code);
+    let tag = adjust.tag();
     let urls = [
-        format!("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={sym},day,,,250,qfq"),
+        format!("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={sym},day,,,250,{tag}"),
         format!("https://web.ifzq.gtimg.cn/appstock/app/kline/kline?param={sym},day,,,250"),
     ];
     urls.iter().find_map(|kurl| {
@@ -246,7 +282,7 @@ pub(crate) fn fetch_remote_bars(code: &str) -> Option<Vec<stocknote_review::Bar>
             .and_then(|v| {
                 v.get("data")
                     .and_then(|d| d.get(&sym))
-                    .and_then(|s| s.get("qfqday").or_else(|| s.get("day")))
+                    .and_then(|s| s.get(format!("{tag}day")).or_else(|| s.get("day")))
                     .and_then(|a| a.as_array())
                     .map(|a| parse_kline_bars(a, true))
             })
@@ -271,7 +307,20 @@ pub fn fetch_stock_bars_until(code: &str, end: &str) -> Option<Vec<stocknote_rev
 /// staleness check needs.
 pub const MARKET_PROBE_SYMBOL: &str = "sh000001";
 
+/// Index bars are the same series for every call in a run, and the sensitivity
+/// grid calls this once per sweep — memoise the market probe.
 pub fn fetch_index_bars(symbol: &str) -> Option<Vec<stocknote_review::Bar>> {
+    if symbol == MARKET_PROBE_SYMBOL {
+        static CACHE: std::sync::OnceLock<Option<Vec<stocknote_review::Bar>>> =
+            std::sync::OnceLock::new();
+        return CACHE
+            .get_or_init(|| fetch_index_bars_uncached(symbol))
+            .clone();
+    }
+    fetch_index_bars_uncached(symbol)
+}
+
+fn fetch_index_bars_uncached(symbol: &str) -> Option<Vec<stocknote_review::Bar>> {
     let urls = [
         format!("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={symbol},day,,,250,qfq"),
         format!("https://web.ifzq.gtimg.cn/appstock/app/kline/kline?param={symbol},day,,,250"),

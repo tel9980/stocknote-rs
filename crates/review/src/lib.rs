@@ -82,8 +82,12 @@ pub fn sma(arr: &[f64], n: usize, i: usize) -> Option<f64> {
     if i + 1 < n {
         return None;
     }
+    // `i - n + 1` underflows when n == i + 1 (e.g. ma60 read at index 59),
+    // which panics in a debug build even though the guard above admits the
+    // case. Adding n first keeps every intermediate non-negative.
+    let start = i + 1 - n;
     let mut s = 0.0;
-    for k in (i - n + 1)..=i {
+    for k in start..=i {
         s += arr[k];
     }
     Some(s / n as f64)

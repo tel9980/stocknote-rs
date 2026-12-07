@@ -1,6 +1,7 @@
 use crate::{
-    bars_are_usable_vs, compute_stats, fetch_index_bars, fetch_names_map, fetch_stock_bars,
-    is_tradable, last_bar_on_or_before, net_return_pct, ClosedTrade, Stats, MARKET_PROBE_SYMBOL,
+    bars_are_usable_vs, compute_stats, fetch_index_bars, fetch_stock_bars,
+    fetch_stock_bars_adjusted, is_tradable, last_bar_on_or_before, net_return_pct, Adjust,
+    ClosedTrade, Stats, MARKET_PROBE_SYMBOL,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -19,6 +20,132 @@ pub struct BacktestResult {
     pub by_strategy: Vec<(String, Stats)>,
     /// Trades the fill model refused (limit-up buy, limit-down sell).
     pub skipped_unfillable: usize,
+}
+
+/// One cell of the parameter-sensitivity grid.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SensitivityRow {
+    pub param: String,
+    pub value: f64,
+    pub trades: usize,
+    pub win_rate: f64,
+    pub avg_return: f64,
+    pub max_drawdown_pct: f64,
+    /// Trades minus the baseline's, so the reader sees whether a knob only
+    /// changes the sample size or actually changes the outcome.
+    pub trade_delta: i64,
+    /// The parameter value the live picker currently uses.
+    pub is_baseline: bool,
+}
+
+/// How much the result moves when one threshold moves.
+///
+/// A single backtest number is a point estimate; what matters before trusting
+/// it is whether that number survives being nudged. Each parameter is swept
+/// one at a time (holding the rest at the live value), because the point is
+/// "is this knob load-bearing", not "find the best combination" — the latter
+/// would just be curve fitting with extra steps.
+pub fn run_sensitivity(codes: &[String], from: &str, to: &str) -> Vec<SensitivityRow> {
+    let mut cache: HashMap<String, Vec<stocknote_review::Bar>> = HashMap::new();
+    for c in codes {
+        if let Some(b) = fetch_stock_bars_adjusted(c, Adjust::Hfq) {
+            cache.insert(c.clone(), b);
+        }
+    }
+    let lookup = |c: &str| cache.get(c).cloned();
+    run_sensitivity_with(codes, from, to, &lookup)
+}
+
+/// Same as [`run_sensitivity`] with an injectable bar source.
+pub fn run_sensitivity_with<F>(
+    codes: &[String],
+    from: &str,
+    to: &str,
+    lookup: &F,
+) -> Vec<SensitivityRow>
+where
+    F: Fn(&str) -> Option<Vec<stocknote_review::Bar>>,
+{
+    let base = backtest_cfg();
+    let base_res = run_backtest_with(codes, from, to, &base, lookup);
+    let base_trades = base_res.trades.len();
+
+    let sweeps: Vec<(&str, Vec<f64>)> = vec![
+        ("vol_ratio", vec![0.9, 1.0, 1.1, 1.2, 1.3, 1.5]),
+        ("rsi_low", vec![20.0, 25.0, 30.0, 35.0, 40.0]),
+        ("rsi_high", vec![65.0, 68.0, 70.0, 72.0, 75.0]),
+        ("atr_max", vec![3.5, 4.0, 4.5, 5.5, 8.0]),
+    ];
+
+    let mut out = Vec::new();
+    for (name, values) in sweeps {
+        for v in values {
+            let mut cfg = base.clone();
+            match name {
+                "vol_ratio" => cfg.vol_ratio = v,
+                "rsi_low" => cfg.rsi_low = v,
+                "rsi_high" => cfg.rsi_high = v,
+                "atr_max" => cfg.atr_max = v,
+                _ => {}
+            }
+            let r = run_backtest_with(codes, from, to, &cfg, lookup);
+            let is_baseline = match name {
+                "vol_ratio" => (v - base.vol_ratio).abs() < 1e-9,
+                "rsi_low" => (v - base.rsi_low).abs() < 1e-9,
+                "rsi_high" => (v - base.rsi_high).abs() < 1e-9,
+                "atr_max" => (v - base.atr_max).abs() < 1e-9,
+                _ => false,
+            };
+            out.push(SensitivityRow {
+                param: name.to_string(),
+                value: v,
+                trades: r.trades.len(),
+                win_rate: r.stats.win_rate,
+                avg_return: r.stats.avg_return,
+                max_drawdown_pct: r.max_drawdown_pct,
+                trade_delta: r.trades.len() as i64 - base_trades as i64,
+                is_baseline,
+            });
+        }
+    }
+    out
+}
+
+/// A parameter is "load-bearing" only if the edge flips sign somewhere inside
+/// the swept range. If every value earns, the exact number is a comfort
+/// blanket, not a discovery.
+pub fn sensitivity_verdict(rows: &[SensitivityRow]) -> Vec<String> {
+    let mut out = Vec::new();
+    for param in ["vol_ratio", "rsi_low", "rsi_high", "atr_max"] {
+        let cells: Vec<&SensitivityRow> = rows.iter().filter(|r| r.param == param).collect();
+        if cells.is_empty() {
+            continue;
+        }
+        let pos = cells.iter().filter(|c| c.avg_return > 0.0).count();
+        let neg = cells.len() - pos;
+        let best = cells
+            .iter()
+            .map(|c| c.avg_return)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let worst = cells
+            .iter()
+            .map(|c| c.avg_return)
+            .fold(f64::INFINITY, f64::min);
+        let tag = if neg == 0 {
+            "全程为正"
+        } else if pos == 0 {
+            "全程为负"
+        } else {
+            "会翻符号"
+        };
+        out.push(format!(
+            "{param}: {tag}（{} 个取值，最好 {:+.2}%，最差 {:+.2}%）",
+            cells.len(),
+            best,
+            worst
+        ));
+    }
+    out
 }
 
 /// Walk forward over historical daily bars with the same golden-gated engine.
@@ -90,8 +217,12 @@ where
     Ok(done)
 }
 
-pub fn run_backtest(codes: &[String], from: &str, to: &str) -> BacktestResult {
-    let cfg = stocknote_review::Config {
+/// The engine config the live picker actually uses. The backtest must share it,
+/// otherwise it scores a strategy nobody trades: an earlier version replayed
+/// with vol_ratio 0.9 / rsi 20-75 / atr 8.0, which is looser than live and
+/// therefore counted setups that would never have been bought.
+pub fn backtest_cfg() -> stocknote_review::Config {
+    stocknote_review::Config {
         s1: true,
         s2: true,
         s3: true,
@@ -100,12 +231,30 @@ pub fn run_backtest(codes: &[String], from: &str, to: &str) -> BacktestResult {
         rsi_low: 20.0,
         rsi_high: 75.0,
         atr_max: 8.0,
-    };
+    }
+}
+
+pub fn run_backtest(codes: &[String], from: &str, to: &str) -> BacktestResult {
+    run_backtest_with(codes, from, to, &backtest_cfg(), &|c| {
+        fetch_stock_bars_adjusted(c, Adjust::Hfq)
+    })
+}
+
+pub fn run_backtest_with<F>(
+    codes: &[String],
+    from: &str,
+    to: &str,
+    cfg: &stocknote_review::Config,
+    bars_of: &F,
+) -> BacktestResult
+where
+    F: Fn(&str) -> Option<Vec<stocknote_review::Bar>>,
+{
     let mut trades: Vec<ClosedTrade> = Vec::new();
     let mut tags: Vec<Vec<String>> = Vec::new();
     let mut skipped_unfillable = 0usize;
 
-    let bt_names = fetch_names_map();
+    let bt_names = crate::names_map_cached();
     // Same market clock as the live path, but resolved at the backtest's end
     // date instead of today, so a 2024 replay is not judged by 2026 sessions.
     let market_bars = fetch_index_bars(MARKET_PROBE_SYMBOL);
@@ -117,7 +266,13 @@ pub fn run_backtest(codes: &[String], from: &str, to: &str) -> BacktestResult {
         if !is_tradable(code, nm) {
             continue;
         }
-        let Some(bars) = fetch_stock_bars(code) else {
+        // 后复权, not 前复权: qfq rescales the whole history every time a stock
+        // goes ex-dividend, so the same window scored in June and December
+        // gives different numbers and you cannot tell whether the strategy or
+        // the data moved. hfq anchors at the listing price, so a bar's value
+        // never changes after the fact. Indicators are unaffected — the two
+        // series differ by one constant factor, so MA/RSI/ATR% agree.
+        let Some(bars) = bars_of(code) else {
             continue;
         };
         if !bars_are_usable_vs(&bars, market_last.as_deref(), to) {
@@ -135,7 +290,7 @@ pub fn run_backtest(codes: &[String], from: &str, to: &str) -> BacktestResult {
                 market: String::new(),
                 bars: bars[..=i].to_vec(),
             };
-            let Some(row) = stocknote_review::analyze(&st, &cfg) else {
+            let Some(row) = stocknote_review::analyze(&st, cfg) else {
                 continue;
             };
             if row.sig.is_empty() {
@@ -224,5 +379,97 @@ pub(crate) fn pct_change(prev: f64, now: f64) -> f64 {
         0.0
     } else {
         (now - prev) / prev * 100.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn series(n: usize) -> Vec<stocknote_review::Bar> {
+        // Trend plus a real pullback cycle: a monotonic ramp pins RSI at 100,
+        // which no strategy accepts, so the grid would measure nothing.
+        (0..n)
+            .map(|i| {
+                let c = 10.0 + i as f64 * 0.02 + 0.45 * ((i as f64) / 4.0).sin();
+                stocknote_review::Bar {
+                    d: format!("2026-{:02}-{:02}", i / 28 + 1, i % 28 + 1),
+                    o: c - 0.02,
+                    h: c + 0.08,
+                    l: c - 0.08,
+                    c,
+                    v: if i % 3 == 0 { 2.0e6 } else { 1.0e6 },
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sensitivity_reports_a_row_per_value_and_marks_the_live_baseline() {
+        let codes = vec!["600000".to_string()];
+        let bars = series(120);
+        // `to` must sit on the last bar: the staleness rule judges a series by
+        // how far it trails the end of the window.
+        let to = bars.last().unwrap().d.clone();
+        let lookup = move |_: &str| Some(bars.clone());
+        let rows = run_sensitivity_with(&codes, "2026-01-01", &to, &lookup);
+        // 6 + 5 + 5 + 5 sweeps.
+        assert_eq!(rows.len(), 21, "{rows:?}");
+        let base: Vec<&SensitivityRow> = rows.iter().filter(|r| r.is_baseline).collect();
+        assert_eq!(base.len(), 4, "one baseline per parameter: {base:?}");
+        for r in &base {
+            assert_eq!(r.trade_delta, 0, "baseline must equal itself: {r:?}");
+        }
+        // Sweeping a knob has to be able to change the trade count, otherwise
+        // the grid is measuring nothing.
+        assert!(rows.iter().any(|r| r.trade_delta != 0), "{rows:?}");
+    }
+
+    #[test]
+    fn verdict_flags_a_parameter_whose_edge_flips_sign() {
+        let rows = vec![
+            SensitivityRow {
+                param: "vol_ratio".into(),
+                value: 1.0,
+                trades: 10,
+                win_rate: 50.0,
+                avg_return: 0.8,
+                max_drawdown_pct: 1.0,
+                trade_delta: 0,
+                is_baseline: false,
+            },
+            SensitivityRow {
+                param: "vol_ratio".into(),
+                value: 1.2,
+                trades: 10,
+                win_rate: 50.0,
+                avg_return: -0.4,
+                max_drawdown_pct: 1.0,
+                trade_delta: 0,
+                is_baseline: true,
+            },
+        ];
+        let v = sensitivity_verdict(&rows);
+        assert_eq!(v.len(), 1);
+        assert!(v[0].contains("会翻符号"), "{v:?}");
+    }
+
+    #[test]
+    fn verdict_says_all_positive_when_no_value_loses() {
+        let rows: Vec<SensitivityRow> = [0.3, 0.5]
+            .iter()
+            .map(|a| SensitivityRow {
+                param: "atr_max".into(),
+                value: 4.5,
+                trades: 5,
+                win_rate: 60.0,
+                avg_return: *a,
+                max_drawdown_pct: 0.5,
+                trade_delta: 0,
+                is_baseline: true,
+            })
+            .collect();
+        let v = sensitivity_verdict(&rows);
+        assert!(v[0].contains("全程为正"), "{v:?}");
     }
 }

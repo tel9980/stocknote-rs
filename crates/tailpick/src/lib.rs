@@ -738,6 +738,13 @@ pub fn fetch_local_breadth() -> Option<(i64, i64)> {
 
 /// Code → name from the pipeline's `names.json` (keys are prefixed: sh600000).
 /// The degraded board path only has codes, so picks used to come out nameless.
+/// Memoised names map. The sensitivity grid runs the same universe a dozen
+/// times, and re-downloading the same 5000-name file each pass is pure waste.
+pub fn names_map_cached() -> HashMap<String, String> {
+    static CACHE: std::sync::OnceLock<HashMap<String, String>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(fetch_names_map).clone()
+}
+
 pub fn fetch_names_map() -> HashMap<String, String> {
     let mut out = HashMap::new();
     let Ok(v) = fetch_json("names.json") else {

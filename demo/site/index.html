@@ -97,6 +97,7 @@
     </div>
   </div>
 </div>
+<div id="tp-todo" style="display:none;margin:10px 0;padding:10px 12px;border-radius:6px;background:#e8f4fd;border-left:4px solid #1976d2;font-size:14px;line-height:1.6"></div>
 <div id="tp-gate" class="gate" style="display:none"></div>
 <div id="tp-empty" class="empty">暂无信号</div>
 <div id="tp-data" style="display:none">
@@ -422,6 +423,32 @@ function renderPicks(picks){
     }
   }
 }
+// The table answers "what did the engine pick"; this answers "what do I do
+// in the next forty minutes", which is the only question that costs money.
+function renderTodo(d){
+  const box=document.getElementById('tp-todo');
+  const picks=Array.isArray(d.picks)?d.picks:[];
+  const gate=d.gate||{};
+  const parts=[];
+  if(d.degraded===true){
+    parts.push('数据源降级，今天不出票，空仓。');
+  } else if(gate.ok!==true){
+    parts.push('大盘触发大跌闸门，今天不交易。');
+  } else if(!picks.length){
+    parts.push('闸门通过但没有符合条件的票 —— 空仓等下一个交易日。');
+  } else {
+    const names=picks.map(p=>tpVal(p.code)+' '+tpVal(p.name)+' '+tpNum(p.signal_price)).join(' · ');
+    parts.push('今天 '+picks.length+' 只：'+names+'。');
+    parts.push('14:55 复核后再下单，明天 15:10 前卖出。');
+  }
+  const checked=Object.keys(lastChecks).length;
+  if(checked){
+    const bad=Object.keys(lastChecks).filter(k=>lastChecks[k].verdict&&lastChecks[k].verdict!=='ok').length;
+    parts.push(bad?('14:55 复核：'+bad+' 只偏离过大，按复核价判断别追。'):'14:55 复核：价格未明显偏离，可照原计划。');
+  }
+  box.textContent=parts.join(' ');
+  box.style.display=parts.length?'':'none';
+}
 function renderBlacklist(d){
   // A filter nobody can audit is a filter nobody trusts: say which names the
   // fundamental screen removed, not just that something was removed.
@@ -447,6 +474,7 @@ function renderBlacklist(d){
 function renderTailpick(d){
   lastTailpick=d;
   renderBlacklist(d);
+  renderTodo(d);
   document.getElementById('tp-updated').textContent=tpVal(d.updated);
   const gate=d.gate||{};
   const g=document.getElementById('tp-gate');
@@ -513,6 +541,7 @@ function tpReset(msg){
   document.getElementById('tp-data').style.display='none';
   document.getElementById('tp-due').textContent='';
   document.getElementById('tp-black').style.display='none';
+  document.getElementById('tp-todo').style.display='none';
 }
 // A bare fetch() has no timeout: a blocked or black-holed host never rejects,
 // so `await` hangs forever and the panel sticks on "加载中…". Always race it

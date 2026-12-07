@@ -141,6 +141,12 @@ check(
   check('soft warnings are shown but not dropped', /\[仅提示\]/.test(html) && /r\.hard===true/.test(html));
   check('blacklist block is cleared on reset', /tp-black'\)\.style\.display='none'/.test(html));
 
+  // The banner is the only place that says what to DO, so it must exist and
+  // must cover the empty / gated / degraded cases rather than only the happy one.
+  check('page has an action banner', /id="tp-todo"/.test(html) && /function renderTodo\(/.test(html));
+  check('banner covers gated and empty cases', /今天不交易/.test(html) && /空仓等下一个交易日/.test(html));
+  check('banner is cleared on reset', /tp-todo'\)\.style\.display='none'/.test(html));
+
   console.log(failed ? `\n❌ page smoke FAILED (${failed})` : '\n✅ page smoke PASSED');
   process.exit(failed ? 1 : 0);
 })();
