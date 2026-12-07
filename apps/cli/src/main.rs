@@ -289,16 +289,58 @@ fn run_with_args(args: Vec<String>) -> R {
             }
         }
         "tailpick" => {
-            use stocknote_tailpick::run_analysis;
+            use stocknote_tailpick::{run_analysis_with, ClosedTrade, PendingSell};
             let out_path: Option<PathBuf> = tail
                 .iter()
                 .skip_while(|a| *a != "--out")
                 .nth(1)
                 .map(PathBuf::from);
             let force = tail.iter().any(|a| a == "--force");
-            let result = run_analysis();
+            // P0-1/2: pre-read DB so published JSON carries real stats, signal ids
+            // and pending-sell reminders; analysis itself stays DB-independent.
             let db = Database::open(&path)?;
             db.ensure_schema()?;
+            let all_signals = db.list_tailpick_signals()?;
+            let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+            let mut ids: Vec<(i64, String)> = Vec::new();
+            let mut trades: Vec<ClosedTrade> = Vec::new();
+            let mut pending: Vec<PendingSell> = Vec::new();
+            for sig in &all_signals {
+                if sig.1 == today {
+                    ids.push((sig.0, sig.2.clone()));
+                }
+                let fills = db.tailpick_fills_for(sig.0)?;
+                let mut buy: Option<(f64, String)> = None;
+                let mut sell: Option<(f64, String)> = None;
+                for (side, price, _shares, d) in fills {
+                    if side == "buy" && buy.is_none() {
+                        buy = Some((price, d));
+                    } else if side == "sell" && sell.is_none() {
+                        sell = Some((price, d));
+                    }
+                }
+                if let (Some((b, _)), Some((sl, sd))) = (buy.as_ref(), sell.as_ref()) {
+                    trades.push(ClosedTrade {
+                        signal_id: sig.0,
+                        code: sig.2.clone(),
+                        name: sig.3.clone(),
+                        buy_price: *b,
+                        sell_price: *sl,
+                        close_date: sd.clone(),
+                    });
+                } else if let Some((b, bd)) = buy {
+                    if bd < today {
+                        pending.push(PendingSell {
+                            signal_id: sig.0,
+                            code: sig.2.clone(),
+                            name: sig.3.clone(),
+                            buy_price: b,
+                            buy_date: bd,
+                        });
+                    }
+                }
+            }
+            let result = run_analysis_with(Some((ids, trades, pending)));
             if !force {
                 let existing = db.list_tailpick_signals()?;
                 if existing.iter().any(|r| r.1 == result.date) {
@@ -375,7 +417,9 @@ fn run_with_args(args: Vec<String>) -> R {
             let db = Database::open(&path)?;
             db.ensure_schema()?;
             let signals = db.list_tailpick_signals()?;
-            let mut returns: Vec<f64> = Vec::new();
+            let mut trades: Vec<stocknote_tailpick::ClosedTrade> = Vec::new();
+            let mut pending: Vec<(i64, String, String, f64, String)> = Vec::new();
+            let today = chrono::Local::now().format("%Y-%m-%d").to_string();
             for s in &signals {
                 let fills = db.tailpick_fills_for(s.0)?;
                 let mut buy = None;
@@ -388,37 +432,44 @@ fn run_with_args(args: Vec<String>) -> R {
                     }
                 }
                 let pnl = match (&buy, &sell) {
-                    (Some((b, _)), Some((sl, _))) if *b > 0.0 => Some((*sl / *b - 1.0) * 100.0),
+                    (Some((b, _)), Some((sl, _))) if *b > 0.0 => {
+                        Some(stocknote_tailpick::net_return_pct(*b, *sl))
+                    }
                     _ => None,
                 };
-                if let Some(v) = pnl {
-                    let include = match period.as_str() {
-                        "month" => buy.as_ref().is_some_and(|(_, d)| {
-                            d.len() >= 7
-                                && d[..7] == chrono::Local::now().format("%Y-%m").to_string()
-                        }),
-                        "year" => buy.as_ref().is_some_and(|(_, d)| {
-                            d.len() >= 4 && d[..4] == chrono::Local::now().format("%Y").to_string()
-                        }),
-                        _ => true,
-                    };
-                    if include {
-                        returns.push(v);
+                if let (Some((b, _)), Some((sl, sd))) = (&buy, &sell) {
+                    trades.push(stocknote_tailpick::ClosedTrade {
+                        signal_id: s.0,
+                        code: s.2.clone(),
+                        name: s.3.clone(),
+                        buy_price: *b,
+                        sell_price: *sl,
+                        close_date: sd.clone(),
+                    });
+                } else if let Some((b, bd)) = &buy {
+                    if bd < &today {
+                        pending.push((s.0, s.2.clone(), s.3.clone(), *b, bd.clone()));
                     }
                 }
                 println!(
-                    "{} {} {} {} score={} status={} pnl={}",
+                    "#{} {} {} {} score={} status={} pnl={}",
+                    s.0,
                     s.1,
                     s.2,
                     s.3,
-                    s.4,
                     s.6,
                     s.11,
                     pnl.map(|v| format!("{v:+.2}%"))
                         .unwrap_or_else(|| "-".into())
                 );
             }
-            let stats = stocknote_tailpick::compute_stats(&period, &returns);
+            if !pending.is_empty() {
+                println!("DUE SELL ({}):", pending.len());
+                for (id, code, name, price, bd) in &pending {
+                    println!("  #{id} {code} {name} buy={price} on {bd} — 次日应卖出，请补 tailpick-fill {id} sell <价>");
+                }
+            }
+            let stats = stocknote_tailpick::stats_from_trades(&period, &trades);
             println!(
                 "STATS period={} trades={} wins={} losses={} win_rate={:.1}% profit_factor={:.2} avg_return={:+.2}%",
                 stats.period, stats.trades, stats.wins, stats.losses,

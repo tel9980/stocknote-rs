@@ -108,6 +108,7 @@ pub fn rank_sectors(
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Pick {
+    pub signal_id: Option<i64>,
     pub code: String,
     pub name: String,
     pub sector: String,
@@ -120,6 +121,35 @@ pub struct Pick {
     pub buy_price: Option<f64>,
     pub sell_price: Option<f64>,
     pub pnl_pct: Option<f64>,
+}
+
+/// One closed round-trip read from the DB — used for fee-adjusted stats.
+/// DB-injected extras: (today's signal ids by code, closed trades, pending sells).
+pub type AnalysisExtras = (Vec<(i64, String)>, Vec<ClosedTrade>, Vec<PendingSell>);
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ClosedTrade {
+    pub signal_id: i64,
+    pub code: String,
+    pub name: String,
+    pub buy_price: f64,
+    pub sell_price: f64,
+    pub close_date: String,
+}
+
+/// Default A-share round-trip cost: commission 万2.5 both sides (min ¥5 ignored
+/// on percentage basis), stamp duty 千1 on sell only.
+pub const COMMISSION_RATE: f64 = 0.00025;
+pub const STAMP_DUTY_RATE: f64 = 0.001;
+
+/// Net return percentage of one round-trip, after commission + stamp duty.
+pub fn net_return_pct(buy: f64, sell: f64) -> f64 {
+    if buy <= 0.0 {
+        return 0.0;
+    }
+    let gross = sell / buy - 1.0;
+    let costs = COMMISSION_RATE * 2.0 + STAMP_DUTY_RATE * (sell / buy);
+    (gross - costs) * 100.0
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -141,11 +171,37 @@ pub struct TailpickOutput {
     pub sectors: Vec<Sector>,
     pub picks: Vec<Pick>,
     pub stats: Stats,
+    /// true when Eastmoney rate-limited and local boards.json fallback was used.
+    pub degraded: bool,
+    /// signals with a buy fill but no sell fill (next-day sell reminder).
+    pub pending_sells: Vec<PendingSell>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PendingSell {
+    pub signal_id: i64,
+    pub code: String,
+    pub name: String,
+    pub buy_price: f64,
+    pub buy_date: String,
+}
+
+/// Resolve a usable curl: prefer PATH, then the in-repo shim (survives /tmp cleanup).
+pub fn curl_bin() -> String {
+    let candidates = ["curl", "/workspace/stocknote-rs/scripts/curl"];
+    for c in candidates {
+        if let Ok(out) = std::process::Command::new(c).arg("--version").output() {
+            if out.status.success() {
+                return c.to_string();
+            }
+        }
+    }
+    "curl".into()
 }
 
 /// HTTP GET via curl subprocess — mirrors crates/quote, no new dependency.
 pub fn http_get(url: &str) -> Result<String, String> {
-    let out = std::process::Command::new("curl")
+    let out = std::process::Command::new(curl_bin())
         .args(["-fsSL", "--max-time", "20", url])
         .output()
         .map_err(|e| format!("curl failed: {e}"))?;
@@ -250,6 +306,7 @@ pub fn pick_stocks(
         for (row, _name) in rows.into_iter().take(1) {
             let signals: Vec<String> = row.sig.iter().map(|s| s.to_string()).collect();
             picks.push(Pick {
+                signal_id: None,
                 code: row.code,
                 name: row.name,
                 sector: sec.name.clone(),
@@ -297,11 +354,101 @@ fn diff_items(v: &serde_json::Value) -> Vec<serde_json::Value> {
     Vec::new()
 }
 
+/// P1-6: live up/down counts from Eastmoney ulist f104/f105 across the five
+/// main indices. Sums are a market-breadth proxy used by the big-drop gate.
+pub fn fetch_live_breadth() -> Option<(i64, i64)> {
+    let url = "https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&invt=2&fields=f12,f14,f104,f105,f106&secids=1.000001,0.399001,0.399006,1.000688,0.899050";
+    let text = http_get(url).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let diff = v.get("data")?.get("diff")?;
+    let items: Vec<serde_json::Value> = diff.as_array().cloned().unwrap_or_else(|| {
+        diff.as_object()
+            .map(|o| o.values().cloned().collect())
+            .unwrap_or_default()
+    });
+    let mut up = 0i64;
+    let mut down = 0i64;
+    for it in items {
+        up += it.get("f104").and_then(|x| x.as_i64()).unwrap_or(0);
+        down += it.get("f105").and_then(|x| x.as_i64()).unwrap_or(0);
+    }
+    if up + down > 0 {
+        Some((up, down))
+    } else {
+        None
+    }
+}
+
+/// P1-7: 5-day sector continuity from signal-data board-hist.json.
+/// Returns Ok((code -> continuity, code -> synthetic clist row)) for degraded mode.
+pub fn board_history() -> Result<(HashMap<String, i64>, Vec<serde_json::Value>), String> {
+    let v = fetch_json("board-hist.json")?;
+    let boards = v
+        .get("boards")
+        .and_then(|b| b.as_object())
+        .ok_or("no boards")?;
+    let mut continuity: HashMap<String, i64> = HashMap::new();
+    let mut raw: Vec<serde_json::Value> = Vec::new();
+    for (code, b) in boards {
+        let series = b
+            .get("series")
+            .and_then(|s| s.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let streak: i64 = series
+            .iter()
+            .rev()
+            .take_while(|x| x.as_f64().unwrap_or(0.0) > 0.0)
+            .count() as i64;
+        // boards.json codes are non-BK numeric; prefix to match limitup hybk mapping fallback
+        continuity.insert(format!("BK{code}"), streak);
+        let avg = b.get("avg").and_then(|x| x.as_f64()).unwrap_or(0.0);
+        raw.push(serde_json::json!({
+            "f12": format!("BK{code}"),
+            "f14": b.get("name").and_then(|x| x.as_str()).unwrap_or(code.as_str()),
+            "f3": (avg * 100.0) as i64,
+            "f62": 0.0,
+        }));
+    }
+    Ok((continuity, raw))
+}
+
+/// P0-3: degraded sector list from local boards.json (1072 boards with member
+/// codes) + limit-up counts, used when Eastmoney clist is rate-limited.
+pub fn fallback_sectors_from_boards(
+    limitup_counts: &HashMap<String, i64>,
+    continuity: &HashMap<String, i64>,
+) -> Vec<Sector> {
+    let Ok(v) = fetch_json("boards.json") else {
+        return Vec::new();
+    };
+    let Some(boards) = v.get("boards").and_then(|x| x.as_array()) else {
+        return Vec::new();
+    };
+    let mut raw: Vec<serde_json::Value> = Vec::new();
+    for b in boards {
+        let Some(code) = b.get("code").and_then(|x| x.as_str()) else {
+            continue;
+        };
+        let Some(name) = b.get("name").and_then(|x| x.as_str()) else {
+            continue;
+        };
+        let key = format!("BK{code}");
+        raw.push(serde_json::json!({
+            "f12": key,
+            "f14": name,
+            "f3": 0,
+            "f62": 0,
+        }));
+    }
+    rank_sectors(&raw, limitup_counts, continuity)
+}
+
 /// 14:30 实时指数涨跌：腾讯 qt.gtimg.cn（GBK）。字段 [3]=现价 [4]=昨收。
 /// 失败时返回 Err，run_analysis 会退回 signal-data 的 indices.json 快照。
 pub fn fetch_live_indices() -> Result<Vec<(String, f64)>, String> {
     let url = "https://qt.gtimg.cn/q=sh000001,sz399006,sh000688,bj899050";
-    let bytes = std::process::Command::new("curl")
+    let bytes = std::process::Command::new(curl_bin())
         .args(["-fsSL", "--max-time", "15", url])
         .output()
         .map_err(|e| format!("curl indices: {e}"))?;
@@ -351,6 +498,12 @@ fn market_prefix(code: &str) -> &'static str {
 /// Full 14:30 analysis. Each upstream step degrades gracefully: a failed
 /// data source yields an empty list rather than aborting the whole run.
 pub fn run_analysis() -> TailpickOutput {
+    run_analysis_with(None)
+}
+
+/// Full analysis. `extra`: persisted signal ids / fills, injected by the CLI so
+/// the published JSON carries real stats/signal ids without a DB dep here.
+pub fn run_analysis_with(extra: Option<AnalysisExtras>) -> TailpickOutput {
     // 1) Gate: prefer LIVE index quotes at 14:30; fall back to the
     // signal-data snapshot only if the live feed fails.
     let mut indices: Vec<(String, f64)> = Vec::new();
@@ -374,13 +527,18 @@ pub fn run_analysis() -> TailpickOutput {
             }
         }
     }
-    let (up, down) = match fetch_json("stats.json") {
-        Ok(v) => (
-            v.get("up").and_then(|x| x.as_i64()).unwrap_or(0),
-            v.get("down").and_then(|x| x.as_i64()).unwrap_or(0),
-        ),
-        Err(_) => (0, 0),
-    };
+    // P1-6: real-time breadth from Eastmoney (f104=up, f105=down);
+    // fall back to the stats.json snapshot only when the live feed fails.
+    let mut breadth = fetch_live_breadth();
+    if breadth.is_none() {
+        if let Ok(v) = fetch_json("stats.json") {
+            breadth = Some((
+                v.get("up").and_then(|x| x.as_i64()).unwrap_or(0),
+                v.get("down").and_then(|x| x.as_i64()).unwrap_or(0),
+            ));
+        }
+    }
+    let (up, down) = breadth.unwrap_or((0, 0));
     let gate = market_gate(&indices, up, down);
 
     // 2) Sector fund-flow + limit-up pool.
@@ -442,7 +600,15 @@ pub fn run_analysis() -> TailpickOutput {
             sector_of_code.insert(code, hybk);
         }
     }
-    let sectors = rank_sectors(&raw_sectors, &limitup_counts, &HashMap::new());
+    // P1-7: real 5-day continuity; P0-3: if Eastmoney clist was rate-limited,
+    // synthesize sectors from local boards.json + limit-up counts.
+    let (continuity, _hist_raw) = board_history().unwrap_or_default();
+    let degraded = raw_sectors.is_empty();
+    let sectors = if degraded {
+        fallback_sectors_from_boards(&limitup_counts, &continuity)
+    } else {
+        rank_sectors(&raw_sectors, &limitup_counts, &continuity)
+    };
 
     // 3) For each top sector, take a handful of candidates (limit-up members
     // first, then top movers) and score them with the golden-gated engine.
@@ -453,11 +619,35 @@ pub fn run_analysis() -> TailpickOutput {
             "https://push2.eastmoney.com/api/qt/clist/get?pn=1&pz=30&po=1&fid=f3&fs=b:{}&fields=f12,f14,f3",
             sec.code
         );
-        let members = http_get(&cons_url)
+        let mut members = http_get(&cons_url)
             .ok()
             .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
             .map(|v| diff_items(&v))
             .unwrap_or_default();
+        if members.is_empty() {
+            // degraded: board codes are numeric (BK<code>); use boards.json members.
+            if let Ok(v) = fetch_json("boards.json") {
+                if let Some(bs) = v.get("boards").and_then(|x| x.as_array()) {
+                    let numeric = sec.code.strip_prefix("BK").unwrap_or(&sec.code);
+                    if let Some(b) = bs
+                        .iter()
+                        .find(|b| b.get("code").and_then(|x| x.as_str()) == Some(numeric))
+                    {
+                        members = b
+                            .get("codes")
+                            .and_then(|x| x.as_array())
+                            .cloned()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .take(30)
+                            .map(
+                                |c| serde_json::json!({"f12": c.as_str().unwrap_or(""), "f14": ""}),
+                            )
+                            .collect();
+                    }
+                }
+            }
+        }
         let mut cand: Vec<(String, String)> = members
             .iter()
             .filter_map(|m| {
@@ -502,7 +692,14 @@ pub fn run_analysis() -> TailpickOutput {
         constituents.insert(sec.code.clone(), cand);
     }
     let _ = sector_of_code; // retained for future sector tagging of limit-ups
-    let picks = pick_stocks(&constituents, &klines, &limitup_codes, &sectors, 3);
+    let degraded_flag = degraded && !sectors.is_empty();
+    let mut picks = pick_stocks(&constituents, &klines, &limitup_codes, &sectors, 3);
+    // P0-2: attach persisted signal ids so users can call tailpick-fill <id>.
+    if let Some((ids, _, _)) = &extra {
+        for p in &mut picks {
+            p.signal_id = ids.iter().find(|(_, c)| c == &p.code).map(|(id, _)| *id);
+        }
+    }
 
     TailpickOutput {
         updated: now_label(),
@@ -510,16 +707,39 @@ pub fn run_analysis() -> TailpickOutput {
         gate,
         sectors,
         picks,
-        stats: Stats {
-            period: "all".into(),
-            trades: 0,
-            wins: 0,
-            losses: 0,
-            win_rate: 0.0,
-            profit_factor: 0.0,
-            avg_return: 0.0,
-        },
+        stats: extra
+            .as_ref()
+            .map(|e| stats_from_trades("all", &e.1))
+            .unwrap_or(Stats {
+                period: "all".into(),
+                trades: 0,
+                wins: 0,
+                losses: 0,
+                win_rate: 0.0,
+                profit_factor: 0.0,
+                avg_return: 0.0,
+            }),
+        degraded: degraded_flag,
+        pending_sells: extra.as_ref().map(|e| e.2.clone()).unwrap_or_default(),
     }
+}
+
+/// Fee-adjusted stats from real closed trades, filtered by the SELL (close)
+/// date for `month`/`year`. `all` includes everything.
+pub fn stats_from_trades(period: &str, trades: &[ClosedTrade]) -> Stats {
+    let now = Local::now();
+    let ym = now.format("%Y-%m").to_string();
+    let yy = now.format("%Y").to_string();
+    let returns: Vec<f64> = trades
+        .iter()
+        .filter(|t| match period {
+            "month" => t.close_date.starts_with(&ym),
+            "year" => t.close_date.starts_with(&yy),
+            _ => true,
+        })
+        .map(|t| net_return_pct(t.buy_price, t.sell_price))
+        .collect();
+    compute_stats(period, &returns)
 }
 
 /// Win rate / profit factor / average return from closed round-trips.
@@ -535,10 +755,12 @@ pub fn compute_stats(period: &str, returns: &[f64]) -> Stats {
     };
     let gross_win: f64 = returns.iter().filter(|r| **r > 0.0).sum();
     let gross_loss: f64 = returns.iter().filter(|r| **r < 0.0).map(|r| -r).sum();
+    // Cap when there are no losses so the JSON stays finite (serde_json would
+    // otherwise serialize Infinity as null and the page shows a blank).
     let profit_factor = if gross_loss > 0.0 {
-        gross_win / gross_loss
+        (gross_win / gross_loss).min(999.99)
     } else if gross_win > 0.0 {
-        f64::INFINITY
+        999.99
     } else {
         0.0
     };
@@ -609,6 +831,55 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert!(out[0].code == "BK2", "sector B should rank first");
         assert!((out[0].flow_yi - 5.0).abs() < 1e-9);
+    }
+    #[test]
+    fn net_return_includes_fees() {
+        let r = net_return_pct(10.0, 11.0);
+        assert!(
+            r > 8.0 && r < 10.0,
+            "net return {r} should be below 10% gross"
+        );
+        assert_eq!(net_return_pct(0.0, 11.0), 0.0);
+    }
+    #[test]
+    fn stats_from_trades_counts_closed_roundtrips() {
+        let trades = vec![
+            ClosedTrade {
+                signal_id: 1,
+                code: "600132".into(),
+                name: "重庆啤酒".into(),
+                buy_price: 10.0,
+                sell_price: 11.0,
+                close_date: Local::now().format("%Y-%m-%d").to_string(),
+            },
+            ClosedTrade {
+                signal_id: 2,
+                code: "000506".into(),
+                name: "招金黄金".into(),
+                buy_price: 10.0,
+                sell_price: 9.0,
+                close_date: Local::now().format("%Y-%m-%d").to_string(),
+            },
+        ];
+        let st = stats_from_trades("all", &trades);
+        assert_eq!(st.trades, 2);
+        assert_eq!(st.wins, 1);
+        assert_eq!(st.losses, 1);
+        assert!(st.profit_factor > 0.0 && st.profit_factor.is_finite());
+        let month = stats_from_trades("month", &trades);
+        assert_eq!(month.trades, 2);
+    }
+    #[test]
+    fn rank_sectors_uses_continuity() {
+        let raw: Vec<serde_json::Value> = serde_json::from_str(
+            r#"[{"f12":"BK1","f14":"甲","f3":0,"f62":0},{"f12":"BK2","f14":"乙","f3":0,"f62":0}]"#,
+        )
+        .unwrap();
+        let mut c = HashMap::new();
+        c.insert("BK2".into(), 3);
+        let out = rank_sectors(&raw, &HashMap::new(), &c);
+        assert_eq!(out[0].code, "BK2");
+        assert_eq!(out[0].continuity, 3);
     }
     #[test]
     fn parse_qfq_and_sig_shapes() {

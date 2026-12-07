@@ -3,7 +3,9 @@
 # 由 DSH schedule 在每个交易日 14:30 触发；幂等，同日重跑更新 tailpick.json。
 set -euo pipefail
 
-export PATH=/root/.cargo/bin:/tmp/bin:/root/.dsh/bin:$PATH
+export PATH=/root/.cargo/bin:/root/.dsh/bin:$PATH
+# in-repo curl shim (system has no curl; the old /tmp/bin copy could be wiped)
+export STOCKNOTE_CURL="$(cd "$(dirname "$0")" && pwd)/curl"
 export CARGO_HOME=/root/.cargo RUSTUP_HOME=/root/.rustup CARGO_TARGET_DIR=/root/.cargo/target
 export GH_TOKEN="$(grep -oP '(?<=^GITHUB_TOKEN=).*' /root/.dsh/.env | head -1)"
 
@@ -12,6 +14,28 @@ DATA=/tmp/signal-data-tailpick
 DB="${TAILPICK_DB:-/workspace/stocknote-rs/data/tailpick.db}"
 
 mkdir -p "$(dirname "$DB")"
+
+# 0) 交易日/节假日闸门：用腾讯实时指数行情自带的时间戳(f30, YYYYMMDDHHMMSS)
+# 判断今天是否开市；休市时静默退出，不覆盖已有信号。
+TODAY="$(date +%F)"
+SHIM="$(cd "$(dirname "$0")" && pwd)/curl"
+QUOTE_FILE="$(mktemp)"
+"$SHIM" -fsSL --max-time 20 'https://qt.gtimg.cn/q=sh000001' -o "$QUOTE_FILE" 2>/dev/null || true
+QD="$(python3 -c '
+import sys
+s=open(sys.argv[1],"rb").read().decode("gbk","ignore")
+try:
+    v=s.split("="+chr(34))[1].split(chr(34))[0].split("~")[30]
+    print(v[:8])
+except Exception:
+    print("")
+' "$QUOTE_FILE" 2>/dev/null || true)"
+rm -f "$QUOTE_FILE"
+COMPACT="$(date +%Y%m%d)"
+if [ "${QD}" != "${COMPACT}" ]; then
+  echo "SKIP: 腾讯行情时间 ${QD:-none}，今天 ${COMPACT}（非交易日/行情未更新）"
+  exit 0
+fi
 
 # 1) 跑分析，产出 JSON（信号落到本地 DB，供 tailpick-show/tailpick-fill 统计）
 cd "$ROOT"
