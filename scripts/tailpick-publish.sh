@@ -176,6 +176,27 @@ if [ "$(is_stale)" = "1" ]; then
 fi
 python3 -m json.tool /tmp/tailpick.json >/dev/null || { echo "ERROR: generated JSON invalid"; exit 1; }
 
+# Strategy heat: momentum and mean reversion take turns, so the useful thing to
+# show at 14:30 is which family has been working lately. This is context for a
+# human, not a forecast — a failed heat run must not block the signal.
+if cargo run -q -p stocknote-cli -- tailpick-heat --universe=60 --lookback=20 --hold=5 --out=/tmp/heat.json >/dev/null 2>&1; then
+  python3 - <<'HEATMERGE'
+import json
+try:
+    d = json.load(open('/tmp/tailpick.json'))
+    h = json.load(open('/tmp/heat.json'))
+except Exception as e:
+    print('HEAT: skipped (%s)' % e); raise SystemExit(0)
+d['heat'] = {'end': h.get('end'), 'lookback': h.get('lookback'),
+             'hold_days': h.get('hold_days'), 'verdict': h.get('verdict'),
+             'rows': h.get('rows', [])}
+json.dump(d, open('/tmp/tailpick.json','w'), ensure_ascii=False, indent=2)
+print('HEAT: %s' % h.get('verdict'))
+HEATMERGE
+else
+  echo "HEAT: run failed, publishing without it"
+fi
+
 # P0-3: freshness gate. A rate-limited run still produces *valid* JSON with
 # zero sectors, zero picks and stale=true; publishing that would wipe a good
 # signal set and show an empty board. Refuse and keep the last good version.

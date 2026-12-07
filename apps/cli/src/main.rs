@@ -45,7 +45,9 @@ fn usage() {
     eprintln!("  stocknote tailpick-settle [--db PATH]  auto-record next-day result for every past signal");
     eprintln!("  stocknote tailpick-blacklist [--days N] [--out FILE]  fundamental landmines: loss warnings + lock-up expiries");
     eprintln!("  stocknote backup [--db PATH] [--out FILE]  consistent snapshot (VACUUM INTO); keeps the last 7 by default");
+    eprintln!("  stocknote tailpick-horizons [--universe=N | --codes=A,B] [--from=] [--to=] [--hold=1,3,5,10]  same signals, different exits");
     eprintln!("  stocknote tailpick-tags [--universe=N | --codes=A,B] [--from=] [--to=] [--hold=1,3,5] [--split]  backtest the pipeline's quant tags; --split halves the window");
+    eprintln!("  stocknote tailpick-heat [--universe=N | --codes=A,B] [--lookback=20] [--hold=5] [--out=FILE]  which strategy family has been working lately");
     eprintln!(
         "  stocknote tailpick-backtest --codes=600000,000001 --from=YYYY-MM-DD --to=YYYY-MM-DD"
     );
@@ -106,6 +108,32 @@ fn need<'a>(rest: &'a [String], what: &str) -> Result<&'a str, Box<dyn Error>> {
     rest.first()
         .map(String::as_str)
         .ok_or_else(|| format!("{what} requires a file/argument").into())
+}
+
+/// Resolve `--codes=A,B` or an evenly-spaced `--universe=N` sample.
+///
+/// Even spacing matters: taking the first N codes lands entirely in the
+/// 000/001/002 block, which is one board, not a market.
+fn sample_codes(rest: &[String], default_n: usize) -> Vec<String> {
+    if let Some(list) = rest.iter().find_map(|a| a.strip_prefix("--codes=")) {
+        return list
+            .split(',')
+            .filter(|x| !x.is_empty())
+            .map(str::to_string)
+            .collect();
+    }
+    let n: usize = rest
+        .iter()
+        .find_map(|a| a.strip_prefix("--universe="))
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default_n);
+    let mut all: Vec<String> = stocknote_tailpick::names_map_cached()
+        .into_keys()
+        .filter(|c| stocknote_tailpick::is_tradable_board(c))
+        .collect();
+    all.sort();
+    let step = std::cmp::max(1, all.len() / n);
+    all.into_iter().step_by(step).take(n).collect()
 }
 
 /// Split one CSV line, honouring double-quoted fields and "" escapes.
@@ -554,26 +582,8 @@ fn run_with_args(args: Vec<String>) -> R {
             // Same walk-forward as the picker, but over the pipeline's tags and
             // across several holding periods — the question is whether the
             // signal is real and the horizon is wrong.
-            let codes: Vec<String> =
-                if let Some(list) = rest.iter().find_map(|a| a.strip_prefix("--codes=")) {
-                    list.split(',')
-                        .filter(|x| !x.is_empty())
-                        .map(str::to_string)
-                        .collect()
-                } else {
-                    let n: usize = rest
-                        .iter()
-                        .find_map(|a| a.strip_prefix("--universe="))
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(150);
-                    let mut all: Vec<String> = stocknote_tailpick::names_map_cached()
-                        .into_keys()
-                        .filter(|c| stocknote_tailpick::is_tradable_board(c))
-                        .collect();
-                    all.sort();
-                    all.truncate(n);
-                    all
-                };
+            // Evenly spaced, not the first N: those all sit in one board.
+            let codes = sample_codes(&rest, 150);
             if codes.is_empty() {
                 return Err("tailpick-tags needs --codes=A,B or --universe=N".into());
             }
@@ -636,6 +646,103 @@ fn run_with_args(args: Vec<String>) -> R {
                     }
                     println!("    {}", stocknote_tailpick::split_verdict(&parts));
                 }
+            }
+        }
+        "tailpick-horizons" => {
+            // The picker sells tomorrow because that is what the strategy is
+            // assumed to do, not because it was tested. Hold the signal fixed
+            // and move only the exit.
+            let codes = sample_codes(&rest, 80);
+            if codes.is_empty() {
+                return Err("tailpick-horizons needs --codes=A,B or --universe=N".into());
+            }
+            let from = rest
+                .iter()
+                .find_map(|a| a.strip_prefix("--from="))
+                .unwrap_or("2000-01-01");
+            let to = rest
+                .iter()
+                .find_map(|a| a.strip_prefix("--to="))
+                .unwrap_or("2100-12-31");
+            let holds: Vec<usize> = rest
+                .iter()
+                .find_map(|a| a.strip_prefix("--hold="))
+                .map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect())
+                .unwrap_or_else(|| vec![1, 3, 5, 10]);
+
+            let rows = stocknote_tailpick::run_horizon_matrix(&codes, from, to, &holds);
+            println!(
+                "HORIZON-MATRIX codes={} from={} to={} holds={:?}",
+                codes.len(),
+                from,
+                to,
+                holds
+            );
+            let mut cur = 0usize;
+            for r in &rows {
+                if r.hold_days != cur {
+                    cur = r.hold_days;
+                    println!("  hold={cur} 天  基线 {:+.3}%/笔", r.baseline_avg);
+                }
+                println!(
+                    "    {:<12} trades={:<6} win={:>5.1}%  avg={:>+7.3}%  edge={:>+7.3}pp",
+                    r.strategy, r.trades, r.win_rate, r.avg_return, r.edge_vs_baseline
+                );
+            }
+        }
+        "tailpick-heat" => {
+            // Momentum and mean reversion take turns; neither pays in both
+            // stretches. So the useful 14:30 question is which family is
+            // currently working, not which strategy is "best".
+            let codes = sample_codes(&rest, 80);
+            if codes.is_empty() {
+                return Err("tailpick-heat needs --codes=A,B or --universe=N".into());
+            }
+            let lookback: usize = rest
+                .iter()
+                .find_map(|a| a.strip_prefix("--lookback="))
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(20);
+            let hold: usize = rest
+                .iter()
+                .find_map(|a| a.strip_prefix("--hold="))
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(5);
+            let end = rest
+                .iter()
+                .find_map(|a| a.strip_prefix("--to="))
+                .map(str::to_string)
+                .unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%d").to_string());
+
+            let rows = stocknote_tailpick::run_strategy_heat(&codes, &end, lookback, hold);
+            if rows.is_empty() {
+                return Err("tailpick-heat found no sessions to measure".into());
+            }
+            let verdict = stocknote_tailpick::heat_verdict(&rows, lookback);
+            println!(
+                "HEAT codes={} end={} lookback={} sessions hold={}d",
+                codes.len(),
+                end,
+                lookback,
+                hold
+            );
+            for r in &rows {
+                println!(
+                    "  {:<12} trades={:<5} win={:>5.1}%  avg={:>+7.3}%  edge={:>+7.3}pp",
+                    r.strategy, r.trades, r.win_rate, r.avg_return, r.edge_vs_baseline
+                );
+            }
+            println!("  → {verdict}");
+            if let Some(out) = rest.iter().find_map(|a| a.strip_prefix("--out=")) {
+                let payload = serde_json::json!({
+                    "end": end,
+                    "lookback": lookback,
+                    "hold_days": hold,
+                    "verdict": verdict,
+                    "rows": rows,
+                });
+                std::fs::write(out, serde_json::to_string_pretty(&payload)?)?;
+                println!("wrote {out}");
             }
         }
         "tailpick-fill" => {

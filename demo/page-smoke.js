@@ -147,6 +147,13 @@ check(
   check('banner covers gated and empty cases', /今天不交易/.test(html) && /空仓等下一个交易日/.test(html));
   check('banner is cleared on reset', /tp-todo'\)\.style\.display='none'/.test(html));
 
-  console.log(failed ? `\n❌ page smoke FAILED (${failed})` : '\n✅ page smoke PASSED');
+  // The heat strip exists to stop the page implying one fixed strategy is best:
+  // the two families alternate, so it must name the current one and say so.
+  check('page renders the strategy heat strip', /id="tp-heat"/.test(html));
+  check('heat strip is populated from tailpick.json', /renderHeat\(d\)/.test(html));
+  check('heat strip refuses to pose as a forecast', /不代表接下来还是它/.test(html));
+  check('heat strip is cleared on reset', /tp-heat'\)\.style\.display='none'/.test(html));
+
+console.log(failed ? `\n❌ page smoke FAILED (${failed})` : '\n✅ page smoke PASSED');
   process.exit(failed ? 1 : 0);
 })();

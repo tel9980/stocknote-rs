@@ -110,6 +110,7 @@
     <div style="margin:0 0 8px"><button id="btn-tp-export" class="ghost" type="button">导出成交记录 CSV</button> <button id="btn-tp-clear" class="ghost" type="button">清空本机成交记录</button></div>
     <div class="status" style="margin:-4px 0 8px;color:#888">导出后在本机跑 <code>stocknote tailpick-import-fills --file 成交记录_YYYY-MM-DD.csv</code>，把浏览器里的成交价并进数据库，统计/回测/导出就都认它了（重复导入不会重复记账）。</div>
     <div id="tp-black" style="margin:10px 0;padding:8px 10px;background:#fff8e1;border-left:3px solid #f9a825;font-size:13px;display:none"></div>
+    <div id="tp-heat" style="margin:10px 0;padding:8px 10px;background:#f3e5f5;border-left:3px solid #8e24aa;font-size:13px;display:none"></div>
     <div style="overflow-x:auto"><table id="tp-picks"><thead><tr><th>编号</th><th>代码</th><th>名称</th><th>板块</th><th>信号价</th><th>评分</th><th>信号</th><th>买入条件</th><th>证伪条件</th><th>状态</th><th>买入价</th><th>卖出价</th><th>盈亏%</th><th>止损</th><th>建议股数</th><th>复核价</th></tr></thead><tbody></tbody></table></div>
   </div>
   <div class="card">
@@ -471,9 +472,34 @@ function renderBlacklist(d){
     +(soft.length?'[仅提示] '+soft.slice(0,4).map(fmt).join('　|　')+(soft.length>4?'　…':''):'');
   box.appendChild(ul);
 }
+function renderHeat(d){
+  // Momentum and mean reversion take turns; neither pays in both stretches.
+  // Show which family is currently working as context, never as a forecast.
+  const box=document.getElementById('tp-heat');
+  const h=d&&d.heat;
+  const rows=(h&&Array.isArray(h.rows))?h.rows:[];
+  box.textContent='';
+  if(!rows.length){ box.style.display='none'; return; }
+  box.style.display='';
+  const head=document.createElement('strong');
+  head.textContent='策略温度（近 '+tpVal(h.lookback)+' 个交易日，持有 '+tpVal(h.hold_days)+' 天）';
+  box.appendChild(head);
+  const line=document.createElement('div');
+  line.style.cssText='margin-top:4px;color:#4a148c';
+  line.textContent=rows.map(r=>{
+    const v=Number(r.avg_return);
+    return String(r.strategy).replace(/^s\d /,'')+' '+(v>0?'+':'')+v.toFixed(2)+'%';
+  }).join('　|　')+(h.verdict?'　→　'+h.verdict:'');
+  box.appendChild(line);
+  const note=document.createElement('div');
+  note.style.cssText='margin-top:3px;color:#7b1fa2;font-size:12px';
+  note.textContent='动量类和反转类轮流有效，互斥。这里只说明最近哪类在起作用，不代表接下来还是它。';
+  box.appendChild(note);
+}
 function renderTailpick(d){
   lastTailpick=d;
   renderBlacklist(d);
+  renderHeat(d);
   renderTodo(d);
   document.getElementById('tp-updated').textContent=tpVal(d.updated);
   const gate=d.gate||{};
@@ -541,6 +567,7 @@ function tpReset(msg){
   document.getElementById('tp-data').style.display='none';
   document.getElementById('tp-due').textContent='';
   document.getElementById('tp-black').style.display='none';
+  document.getElementById('tp-heat').style.display='none';
   document.getElementById('tp-todo').style.display='none';
 }
 // A bare fetch() has no timeout: a blocked or black-holed host never rejects,

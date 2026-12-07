@@ -374,6 +374,289 @@ where
     }
 }
 
+/// One cell of the strategy x holding-horizon matrix.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HorizonRow {
+    pub strategy: String,
+    pub hold_days: usize,
+    pub trades: usize,
+    pub win_rate: f64,
+    pub avg_return: f64,
+    pub baseline_avg: f64,
+    pub edge_vs_baseline: f64,
+}
+
+/// Which strategy, if any, earns its keep at a horizon other than tomorrow.
+///
+/// The live picker sells the next session because that is what a 尾盘 strategy
+/// is assumed to do, not because it was ever tested. This holds the signal
+/// fixed and only moves the exit, so the answer is about the holding period
+/// rather than about a different set of trades.
+pub fn run_horizon_matrix(
+    codes: &[String],
+    from: &str,
+    to: &str,
+    holds: &[usize],
+) -> Vec<HorizonRow> {
+    run_horizon_matrix_with(codes, from, to, holds, &|c| {
+        fetch_stock_bars_adjusted(c, Adjust::Hfq)
+    })
+}
+
+/// Same as [`run_horizon_matrix`] with an injectable bar source.
+pub fn run_horizon_matrix_with<F>(
+    codes: &[String],
+    from: &str,
+    to: &str,
+    holds: &[usize],
+    bars_of: &F,
+) -> Vec<HorizonRow>
+where
+    F: Fn(&str) -> Option<Vec<stocknote_review::Bar>>,
+{
+    let cfg = backtest_cfg();
+    let names = crate::names_map_cached();
+    let market_bars = fetch_index_bars(MARKET_PROBE_SYMBOL);
+    let market_last = market_bars
+        .as_ref()
+        .and_then(|b| last_bar_on_or_before(b, to));
+
+    let keys = ["s1", "s2", "s3", "s4"];
+    let label = |k: &str| match k {
+        "s1" => "s1 多头排列",
+        "s2" => "s2 回踩MA20",
+        "s3" => "s3 放量突破",
+        _ => "s4 超跌反弹",
+    };
+
+    // (strategy, hold) -> returns ; ("ALL", hold) -> every signal's return.
+    let mut buckets: HashMap<(String, usize), Vec<f64>> = HashMap::new();
+    let mut baselines: HashMap<usize, Vec<f64>> = HashMap::new();
+
+    for code in codes {
+        let nm = names.get(code).map(String::as_str).unwrap_or("");
+        if !is_tradable(code, nm) {
+            continue;
+        }
+        let Some(bars) = bars_of(code) else { continue };
+        if !bars_are_usable_vs(&bars, market_last.as_deref(), to) {
+            continue;
+        }
+        let limit = price_limit_pct(code);
+        let longest = holds.iter().copied().max().unwrap_or(1);
+
+        for i in 61..bars.len().saturating_sub(1) {
+            // Baseline: the same exit rule with no signal at all, so a
+            // horizon that merely rides the sample's drift cannot pose as a
+            // discovery.
+            for h in holds {
+                let j = i + h;
+                if j < bars.len() {
+                    let d = bars[j].d.as_str();
+                    if d >= from && d <= to {
+                        baselines
+                            .entry(*h)
+                            .or_default()
+                            .push(net_return_pct(bars[i].c, bars[j].c));
+                    }
+                }
+            }
+
+            if i + longest >= bars.len() && longest > 1 {
+                // Still allow the shorter horizons to score this bar.
+            }
+            let st = stocknote_review::Stock {
+                code: code.clone(),
+                name: String::new(),
+                market: String::new(),
+                bars: bars[..=i].to_vec(),
+            };
+            let Some(row) = stocknote_review::analyze(&st, &cfg) else {
+                continue;
+            };
+            if row.sig.is_empty() {
+                continue;
+            }
+            // You cannot buy into a sealed limit-up close.
+            if pct_change(bars[i - 1].c, bars[i].c) >= limit - 0.2 {
+                continue;
+            }
+            let buy = bars[i].c * (1.0 + SLIPPAGE);
+
+            for h in holds {
+                let j = i + h;
+                if j >= bars.len() {
+                    continue;
+                }
+                let exit = &bars[j];
+                if exit.d.as_str() < from || exit.d.as_str() > to {
+                    continue;
+                }
+                // You cannot sell into a sealed limit-down close either.
+                if pct_change(bars[i].c, exit.c) <= -(limit - 0.2) {
+                    continue;
+                }
+                let r = net_return_pct(buy, exit.c * (1.0 - SLIPPAGE));
+                buckets.entry(("ALL".to_string(), *h)).or_default().push(r);
+                for k in keys {
+                    if row.sig.contains(&k) {
+                        buckets
+                            .entry((label(k).to_string(), *h))
+                            .or_default()
+                            .push(r);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut groups: Vec<String> = vec!["ALL".to_string()];
+    groups.extend(keys.iter().map(|k| label(k).to_string()));
+    for g in groups {
+        for h in holds {
+            let Some(rs) = buckets.get(&(g.clone(), *h)) else {
+                continue;
+            };
+            if rs.is_empty() {
+                continue;
+            }
+            let n = rs.len();
+            let wins = rs.iter().filter(|r| **r > 0.0).count();
+            let avg = rs.iter().sum::<f64>() / n as f64;
+            let base = baselines
+                .get(h)
+                .filter(|b| !b.is_empty())
+                .map(|b| b.iter().sum::<f64>() / b.len() as f64)
+                .unwrap_or(0.0);
+            out.push(HorizonRow {
+                strategy: g.clone(),
+                hold_days: *h,
+                trades: n,
+                win_rate: wins as f64 / n as f64 * 100.0,
+                avg_return: avg,
+                baseline_avg: base,
+                edge_vs_baseline: avg - base,
+            });
+        }
+    }
+    out.sort_by(|a, b| {
+        a.hold_days.cmp(&b.hold_days).then_with(|| {
+            b.avg_return
+                .partial_cmp(&a.avg_return)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+    });
+    out
+}
+
+/// One strategy's recent form: how it would have done over the last N sessions.
+///
+/// The two families are mutually exclusive across market phases — momentum
+/// pays in one stretch, mean reversion in the next, and neither pays in both.
+/// So the useful question at 14:30 is not "which strategy is best" but "which
+/// family has been working lately". This answers that, and nothing more: it is
+/// context for a human, not a forecast.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StrategyHeat {
+    pub strategy: String,
+    pub hold_days: usize,
+    pub trades: usize,
+    pub win_rate: f64,
+    pub avg_return: f64,
+    pub baseline_avg: f64,
+    pub edge_vs_baseline: f64,
+}
+
+/// The trading date `sessions` sessions before `end`, read off the index.
+///
+/// A calendar subtraction would drift across holidays and give a window that
+/// is not the one anybody means by "the last 20 sessions".
+pub fn sessions_before(end: &str, sessions: usize) -> Option<String> {
+    let bars = fetch_index_bars(MARKET_PROBE_SYMBOL)?;
+    sessions_before_in(&bars, end, sessions)
+}
+
+/// Same as [`sessions_before`] against a supplied index series.
+pub fn sessions_before_in(
+    bars: &[stocknote_review::Bar],
+    end: &str,
+    sessions: usize,
+) -> Option<String> {
+    let idx = bars.iter().rposition(|b| b.d.as_str() <= end)?;
+    let start = idx.saturating_sub(sessions);
+    bars.get(start).map(|b| b.d.clone())
+}
+
+/// Per-strategy performance over the trailing `sessions` sessions.
+pub fn run_strategy_heat(
+    codes: &[String],
+    end: &str,
+    sessions: usize,
+    hold: usize,
+) -> Vec<StrategyHeat> {
+    let Some(from) = sessions_before(end, sessions) else {
+        return Vec::new();
+    };
+    run_strategy_heat_between(codes, &from, end, hold)
+}
+
+/// Same as [`run_strategy_heat`] with an explicit window.
+pub fn run_strategy_heat_between(
+    codes: &[String],
+    from: &str,
+    end: &str,
+    hold: usize,
+) -> Vec<StrategyHeat> {
+    run_horizon_matrix(codes, from, end, &[hold])
+        .into_iter()
+        .filter(|r| r.strategy != "ALL")
+        .map(|r| StrategyHeat {
+            strategy: r.strategy,
+            hold_days: r.hold_days,
+            trades: r.trades,
+            win_rate: r.win_rate,
+            avg_return: r.avg_return,
+            baseline_avg: r.baseline_avg,
+            edge_vs_baseline: r.edge_vs_baseline,
+        })
+        .collect()
+}
+
+/// One line naming the family that has been working, or saying none has.
+pub fn heat_verdict(rows: &[StrategyHeat], sessions: usize) -> String {
+    if rows.is_empty() {
+        return "样本不足，看不出哪一类在起作用".to_string();
+    }
+    let best = rows
+        .iter()
+        .max_by(|a, b| {
+            a.avg_return
+                .partial_cmp(&b.avg_return)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .expect("non-empty");
+    if best.trades < 10 {
+        return "样本太少，不下结论".to_string();
+    }
+    let family = if best.strategy.starts_with("s4") || best.strategy.starts_with("s2") {
+        "反转类"
+    } else {
+        "动量类"
+    };
+    if best.avg_return <= 0.0 {
+        format!(
+            "近 {sessions} 日没有策略赚钱（最好的是 {} {:.2}%），这段时间该空仓",
+            best.strategy, best.avg_return
+        )
+    } else {
+        format!(
+            "近 {sessions} 日{family}占优：{} {:.2}%/笔（{} 笔，持有 {} 天）",
+            best.strategy, best.avg_return, best.trades, best.hold_days
+        )
+    }
+}
+
 pub(crate) fn pct_change(prev: f64, now: f64) -> f64 {
     if prev.abs() < 1e-9 {
         0.0
@@ -455,6 +738,44 @@ mod tests {
     }
 
     #[test]
+    fn horizon_matrix_holds_the_signal_fixed_and_moves_only_the_exit() {
+        let bars = series(400);
+        let lookup = |_: &str| Some(bars.clone());
+        let rows = run_horizon_matrix_with(
+            &["600000".to_string()],
+            "2026-01-01",
+            "2026-12-31",
+            &[1, 3, 5],
+            &lookup,
+        );
+        assert!(!rows.is_empty(), "the series must produce signals");
+        // Every horizon appears, and the baseline is the same for all
+        // strategies at a given horizon (it is the no-signal drift).
+        for h in [1usize, 3, 5] {
+            let at: Vec<&HorizonRow> = rows.iter().filter(|r| r.hold_days == h).collect();
+            assert!(!at.is_empty(), "hold={h} missing: {rows:?}");
+            let base = at[0].baseline_avg;
+            assert!(at.iter().all(|r| (r.baseline_avg - base).abs() < 1e-9));
+        }
+        // A longer exit cannot leave the trade count of a single strategy
+        // unchanged in general, but it must never exceed the 1-day count for
+        // the same strategy (later exits drop off the end of the series).
+        for st in ["s1 多头排列", "s2 回踩MA20", "s3 放量突破", "s4 超跌反弹"] {
+            let n1 = rows
+                .iter()
+                .find(|r| r.strategy == st && r.hold_days == 1)
+                .map(|r| r.trades)
+                .unwrap_or(0);
+            let n5 = rows
+                .iter()
+                .find(|r| r.strategy == st && r.hold_days == 5)
+                .map(|r| r.trades)
+                .unwrap_or(0);
+            assert!(n5 <= n1, "{st}: {n5} > {n1}");
+        }
+    }
+
+    #[test]
     fn verdict_says_all_positive_when_no_value_loses() {
         let rows: Vec<SensitivityRow> = [0.3, 0.5]
             .iter()
@@ -471,5 +792,66 @@ mod tests {
             .collect();
         let v = sensitivity_verdict(&rows);
         assert!(v[0].contains("全程为正"), "{v:?}");
+    }
+
+    #[test]
+    fn sessions_before_counts_trading_days_not_calendar_days() {
+        // A gap (holiday) between 01-05 and 01-20 must not shift the window:
+        // "3 sessions before 01-22" is 01-20, not 01-19.
+        let bars: Vec<stocknote_review::Bar> = [
+            "2026-01-02",
+            "2026-01-05",
+            "2026-01-20",
+            "2026-01-21",
+            "2026-01-22",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, d)| stocknote_review::Bar {
+            d: (*d).to_string(),
+            o: 10.0,
+            h: 10.1,
+            l: 9.9,
+            c: 10.0 + i as f64,
+            v: 1.0e6,
+        })
+        .collect();
+        assert_eq!(
+            sessions_before_in(&bars, "2026-01-22", 2).as_deref(),
+            Some("2026-01-20")
+        );
+        // Asking for more history than exists clamps to the first bar.
+        assert_eq!(
+            sessions_before_in(&bars, "2026-01-22", 99).as_deref(),
+            Some("2026-01-02")
+        );
+        assert_eq!(sessions_before_in(&bars, "2026-01-01", 2), None);
+    }
+
+    #[test]
+    fn heat_verdict_names_the_family_and_refuses_to_guess() {
+        let mk = |st: &str, n: usize, avg: f64| StrategyHeat {
+            strategy: st.into(),
+            hold_days: 5,
+            trades: n,
+            win_rate: 50.0,
+            avg_return: avg,
+            baseline_avg: -0.5,
+            edge_vs_baseline: avg + 0.5,
+        };
+        let rows = vec![mk("s1 多头排列", 40, -1.2), mk("s4 超跌反弹", 40, 2.4)];
+        let v = heat_verdict(&rows, 20);
+        assert!(v.contains("反转类"), "{v}");
+        assert!(v.contains("s4"), "{v}");
+
+        // Everything losing is a finding too, and must not be dressed up.
+        let rows = vec![mk("s1 多头排列", 40, -1.2), mk("s4 超跌反弹", 40, -0.8)];
+        let v = heat_verdict(&rows, 20);
+        assert!(v.contains("空仓"), "{v}");
+
+        // Too few trades to mean anything.
+        let rows = vec![mk("s4 超跌反弹", 3, 9.0)];
+        assert!(heat_verdict(&rows, 20).contains("样本太少"));
+        assert!(heat_verdict(&[], 20).contains("样本不足"));
     }
 }
