@@ -373,11 +373,17 @@ function renderPicks(picks){
     push(tpCell(tpVal(p.buy_conditions),'wrap'));
     push(tpCell(tpVal(p.falsify),'wrap'));
     push(st);
-    push(tpPriceInput(p.signal_id,'buy',buy));
+    const buyInp=tpPriceInput(p.signal_id,'buy',buy);
+    push(buyInp);
     push(tpPriceInput(p.signal_id,'sell',sell));
     push(pnl==null?'—':tpNum(pnl));
     push(tpNum(p.stop_loss)); push(tpNum(p.suggested_shares));
     tb.appendChild(tr);
+    // Reference comes from the signal file itself (no extra fetch, no CORS).
+    if(buy==null && p.open_price!=null){
+      buyInp.placeholder='今开 '+p.open_price;
+      buyInp.title=`${p.bar_date||''} 开盘 ${p.open_price} / 信号价 ${p.signal_price}`;
+    }
   }
 }
 function renderTailpick(d){

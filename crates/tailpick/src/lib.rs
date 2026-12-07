@@ -214,6 +214,12 @@ pub struct Pick {
     pub stop_loss: f64,
     /// Suggested position in shares (100-share lots), based on a 10k CNY unit.
     pub suggested_shares: i64,
+    /// Latest bar's open/close/date — the fill reference the UI shows next to
+    /// the empty buy box. None when the K-line was missing.
+    #[serde(default)]
+    pub open_price: Option<f64>,
+    #[serde(default)]
+    pub bar_date: String,
 }
 
 /// One closed round-trip read from the DB — used for fee-adjusted stats.
@@ -494,6 +500,11 @@ pub fn pick_stocks(
             let buy_conditions = trade_conditions(&row, &cfg, true);
             let falsify = trade_conditions(&row, &cfg, false);
             let (stop_loss, suggested_shares) = stop_and_size(row.close, row.atr_pct);
+            let last_bar = klines.get(&row.code).and_then(|b| b.last());
+            let (open_price, bar_date) = match last_bar {
+                Some(b) => (Some(b.o), b.d.clone()),
+                None => (None, String::new()),
+            };
             picks.push(Pick {
                 signal_id: None,
                 code: row.code,
@@ -510,6 +521,8 @@ pub fn pick_stocks(
                 pnl_pct: None,
                 stop_loss,
                 suggested_shares,
+                open_price,
+                bar_date,
             });
         }
     }
