@@ -387,13 +387,19 @@ function tpReset(msg){
 }
 async function loadTailpick(){
   const st=document.getElementById('tp-status'); st.textContent='加载中…';
+  // The ag.1211.cc.cd mirror syncs with a lag, so ask both and keep whichever
+  // is newer instead of trusting source order.
   let d=null,err=null;
-  for(const url of TP_URLS){
+  const got=await Promise.all(TP_URLS.map(async url=>{
     try{
       const r=await fetch(url+(url.includes('?')?'&':'?')+'t='+Date.now());
       if(!r.ok) throw new Error('HTTP '+r.status);
-      d=await r.json(); err=null; break;
-    }catch(e){ err=e; }
+      return await r.json();
+    }catch(e){ err=e; return null; }
+  }));
+  for(const x of got){
+    if(!x) continue;
+    if(!d || String(x.updated||'')>String(d.updated||'')) d=x;
   }
   if(!d||!d.updated){ tpReset('暂无信号'); return; }
   // P0-4: today's 14:30 signal only — never present a stale file as today's result.

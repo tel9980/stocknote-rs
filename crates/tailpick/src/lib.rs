@@ -30,6 +30,30 @@ pub struct Gate {
 /// P1-4: a single -2% line misfires, because 北证50 routinely swings 3% while
 /// 上证 rarely does. Each index is judged against its own normal daily range,
 /// so the gate only closes when that index is genuinely out of character.
+/// Board filter: this account does not trade STAR Market (688/689) or Beijing
+/// Stock Exchange (43x/8xx/920). Those boards have different price limits,
+/// liquidity and settlement, and the whole strategy was tuned on main-board +
+/// ChiNext behaviour. Filtering at the source keeps them out of picks, the
+/// backtest and the limit-up bonus alike.
+pub fn is_tradable_board(code: &str) -> bool {
+    let c = code.trim();
+    if c.len() != 6 || !c.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    !(c.starts_with("688")
+        || c.starts_with("689")
+        || c.starts_with("4")
+        || c.starts_with("8")
+        || c.starts_with("920"))
+}
+
+/// Gate indices we actually care about: 科创50 and 北证50 are excluded because
+/// we never hold those names, and letting them close the gate would stop us
+/// trading a main board that is perfectly fine.
+pub fn is_gate_index(name: &str) -> bool {
+    !(name.contains("科创") || name.contains("北证"))
+}
+
 pub fn index_threshold(name: &str) -> f64 {
     match name {
         "北证50" | "北证50指数" => -3.5,
@@ -258,9 +282,26 @@ pub fn http_get(url: &str) -> Result<String, String> {
 }
 
 /// Fetch a JSON file from signal-data (primary) with GitHub raw fallback.
+/// Resolve a signal-data file name to its two mirror URLs.
+///
+/// Callers pass "px.json"; the original code appended ".json" unconditionally,
+/// so every snapshot request went to "px.json.json" and 404'd. That silently
+/// disabled the whole snapshot fallback (boards, indices, breadth, stats) and
+/// made every run look stale.
+pub fn signal_urls(name: &str) -> (String, String) {
+    let file = if name.ends_with(".json") {
+        name.to_string()
+    } else {
+        format!("{name}.json")
+    };
+    (
+        format!("{SIGNAL_BASE}{file}"),
+        format!("{GITHUB_RAW_BASE}{file}"),
+    )
+}
+
 pub fn fetch_json(name: &str) -> Result<serde_json::Value, String> {
-    let primary = format!("{SIGNAL_BASE}{name}.json");
-    let fallback = format!("{GITHUB_RAW_BASE}{name}.json");
+    let (primary, fallback) = signal_urls(name);
     // The CDN occasionally answers 200 with an empty body; an empty body used
     // to short-circuit the fallback and mark the whole run stale, which blocked
     // publishing. Retry once, then try the other mirror.
@@ -374,6 +415,9 @@ pub fn pick_stocks(
         };
         let mut rows: Vec<(stocknote_review::Row, String)> = Vec::new();
         for (code, name) in members {
+            if !is_tradable_board(code) {
+                continue;
+            }
             let Some(bars) = klines.get(code) else {
                 continue;
             };
@@ -533,14 +577,40 @@ pub fn fetch_local_breadth() -> Option<(i64, i64)> {
     }
 }
 
+/// Code → name from the pipeline's `names.json` (keys are prefixed: sh600000).
+/// The degraded board path only has codes, so picks used to come out nameless.
+pub fn fetch_names_map() -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let Ok(v) = fetch_json("names.json") else {
+        return out;
+    };
+    let Some(obj) = v.get("names").and_then(|x| x.as_object()) else {
+        return out;
+    };
+    for (k, val) in obj {
+        let Some(name) = val.as_str() else { continue };
+        let code = k
+            .trim_start_matches("sh")
+            .trim_start_matches("sz")
+            .trim_start_matches("bj")
+            .to_string();
+        if !code.is_empty() {
+            out.insert(code, name.to_string());
+        }
+    }
+    out
+}
+
 pub fn fetch_live_breadth() -> Option<(i64, i64)> {
     let (first, total) = breadth_page(1)?;
     if total <= 0 {
         return None;
     }
     let pages = ((total + 99) / 100) as usize;
-    // All top-ranked names are rising → up = total.
-    if *first.last()? > 0.0 {
+    // All top-ranked names are rising → up = total. Only valid when the whole
+    // market fits on this one page: the list is sorted descending, so a positive
+    // 100th row proves nothing about rows 101..total (they may all be red).
+    if pages == 1 && *first.last()? > 0.0 {
         return Some((total, 0));
     }
     // Even the first name is falling → no risers at all.
@@ -764,6 +834,9 @@ pub fn run_backtest(codes: &[String], from: &str, to: &str) -> BacktestResult {
     let mut skipped_unfillable = 0usize;
 
     for code in codes {
+        if !is_tradable_board(code) {
+            continue;
+        }
         let Some(bars) = fetch_stock_bars(code) else {
             continue;
         };
@@ -874,7 +947,8 @@ fn pct_change(prev: f64, now: f64) -> f64 {
 /// 14:30 实时指数涨跌：腾讯 qt.gtimg.cn（GBK）。字段 [3]=现价 [4]=昨收。
 /// 失败时返回 Err，run_analysis 会退回 signal-data 的 indices.json 快照。
 pub fn fetch_live_indices() -> Result<Vec<(String, f64)>, String> {
-    let url = "https://qt.gtimg.cn/q=sh000001,sz399006,sh000688,bj899050";
+    // 科创50/北证50 intentionally omitted: see is_gate_index.
+    let url = "https://qt.gtimg.cn/q=sh000001,sz399001,sz399006,sh000905,sh000852";
     let bytes = std::process::Command::new(curl_bin())
         .args(["-fsSL", "--max-time", "15", url])
         .output()
@@ -901,7 +975,7 @@ pub fn fetch_live_indices() -> Result<Vec<(String, f64)>, String> {
         let (Ok(cur), Ok(prev)) = (f[3].parse::<f64>(), f[4].parse::<f64>()) else {
             continue;
         };
-        if prev > 0.0 && !name.is_empty() {
+        if prev > 0.0 && !name.is_empty() && is_gate_index(&name) {
             out.push((name, (cur - prev) / prev * 100.0));
         }
     }
@@ -959,7 +1033,7 @@ pub fn run_analysis_on(extra: Option<AnalysisExtras>, date: &str) -> TailpickOut
                         .unwrap_or("")
                         .to_string();
                     let chg = it.get("chg").and_then(|x| x.as_f64()).unwrap_or(0.0);
-                    if !name.is_empty() {
+                    if !name.is_empty() && is_gate_index(&name) {
                         indices.push((name, chg));
                     }
                 }
@@ -1066,6 +1140,7 @@ pub fn run_analysis_on(extra: Option<AnalysisExtras>, date: &str) -> TailpickOut
 
     // 3) For each top sector, take a handful of candidates (limit-up members
     // first, then top movers) and score them with the golden-gated engine.
+    let names_map = fetch_names_map();
     let mut constituents: HashMap<String, Vec<(String, String)>> = HashMap::new();
     let mut all_codes: Vec<String> = Vec::new();
     let mut code_owner: HashMap<String, String> = HashMap::new();
@@ -1107,10 +1182,25 @@ pub fn run_analysis_on(extra: Option<AnalysisExtras>, date: &str) -> TailpickOut
             .iter()
             .filter_map(|m| {
                 let c = m.get("f12")?.as_str()?.to_string();
-                let n = m.get("f14")?.as_str()?.to_string();
+                let n = m
+                    .get("f14")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
                 Some((c, n))
             })
             .collect();
+        // Degraded board path carries codes only; backfill names so a pick is
+        // never published as a bare number.
+        if cand.iter().any(|(_, n)| n.is_empty()) {
+            for (c, n) in cand.iter_mut() {
+                if n.is_empty() {
+                    if let Some(nm) = names_map.get(c) {
+                        *n = nm.clone();
+                    }
+                }
+            }
+        }
         // limit-up members first
         cand.sort_by_key(|(c, _)| !limitup_codes.contains(c));
         cand.truncate(20); // P1-8: wider candidate pool
@@ -1293,6 +1383,45 @@ mod tests {
         );
         assert!(g.ok);
     }
+    #[test]
+    fn signal_urls_never_double_the_extension() {
+        let (p, f) = signal_urls("px.json");
+        assert!(p.ends_with("/px.json"), "{p}");
+        assert!(f.ends_with("/px.json"), "{f}");
+        assert!(!p.contains(".json.json"));
+        // Bare names still work.
+        let (p2, _) = signal_urls("stats");
+        assert!(p2.ends_with("/stats.json"), "{p2}");
+    }
+
+    #[test]
+    fn board_filter_excludes_star_and_beijing() {
+        // Tradable: main board + ChiNext.
+        for c in ["600000", "000001", "002718", "300026", "301001"] {
+            assert!(is_tradable_board(c), "{c} should be tradable");
+        }
+        // Excluded: STAR (688/689) and BSE (43x/8xx/920).
+        for c in ["688981", "689009", "830799", "871981", "920000", "430047"] {
+            assert!(!is_tradable_board(c), "{c} should be excluded");
+        }
+        // Garbage is not silently accepted as tradable.
+        assert!(!is_tradable_board("60000"));
+        assert!(!is_tradable_board("abc123"));
+    }
+
+    #[test]
+    fn gate_ignores_star_and_beijing_indices() {
+        // We do not hold these names, so their crash must not close the gate.
+        assert!(!is_gate_index("科创50"));
+        assert!(!is_gate_index("北证50"));
+        assert!(is_gate_index("上证指数"));
+        assert!(is_gate_index("创业板指"));
+        assert!(is_gate_index("中证1000"));
+        // A 北证50-only crash leaves the gate open once it is filtered out.
+        let g = market_gate(&[("上证指数".into(), -0.8)], 3000, 2000, "live", "live");
+        assert!(g.ok);
+    }
+
     #[test]
     fn index_thresholds_are_tiered() {
         // P1-4: 北证50 has a much wider normal range than 上证.
