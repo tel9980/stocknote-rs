@@ -43,6 +43,7 @@ fn usage() {
     eprintln!("  stocknote tailpick-show [--db PATH] [--period month|year|all]  signals, fills & PnL stats");
     eprintln!("  stocknote tailpick-check [--db PATH] [--out FILE]  re-price today's picks at ~14:55 and flag drift");
     eprintln!("  stocknote tailpick-settle [--db PATH]  auto-record next-day result for every past signal");
+    eprintln!("  stocknote tailpick-blacklist [--days N] [--out FILE]  fundamental landmines: loss warnings + lock-up expiries");
     eprintln!(
         "  stocknote tailpick-backtest --codes=600000,000001 --from=YYYY-MM-DD --to=YYYY-MM-DD"
     );
@@ -753,6 +754,86 @@ fn run_with_args(args: Vec<String>) -> R {
                     wins as f64 / rows.len() as f64 * 100.0,
                     sum / rows.len() as f64
                 );
+            }
+        }
+        "tailpick-blacklist" => {
+            // Fundamental landmines a chart cannot show: a loss warning filed
+            // tonight, or a lock-up expiring tomorrow. Published as
+            // blacklist.json so the page can show what was vetoed.
+            let today = stocknote_tailpick::today_iso();
+            let days = rest
+                .iter()
+                .find_map(|a| a.strip_prefix("--days="))
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(stocknote_tailpick::blacklist::UNLOCK_LOOKAHEAD_DAYS);
+            let out = rest
+                .iter()
+                .find_map(|a| a.strip_prefix("--out="))
+                .map(std::path::PathBuf::from)
+                .or_else(|| {
+                    rest.iter()
+                        .position(|a| a == "--out")
+                        .and_then(|i| rest.get(i + 1))
+                        .map(std::path::PathBuf::from)
+                });
+            let mut entries: std::collections::HashMap<String, stocknote_tailpick::BlackEntry> =
+                std::collections::HashMap::new();
+            let fc = stocknote_tailpick::blacklist::fetch_forecast_risks(
+                &today,
+                stocknote_tailpick::blacklist::FORECAST_LOOKBACK_DAYS,
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("NOTE: 业绩预告源失败（{e}），本次只用解禁数据");
+                Vec::new()
+            });
+            let un = stocknote_tailpick::blacklist::fetch_unlock_risks(&today, days)
+                .unwrap_or_else(|e| {
+                    eprintln!("NOTE: 解禁源失败（{e}），本次只用业绩预告");
+                    Vec::new()
+                });
+            for e in fc.iter().chain(un.iter()) {
+                let slot = entries.entry(e.code.clone()).or_insert_with(|| e.clone());
+                if slot.code != e.code {
+                    continue;
+                }
+                if slot.reasons != e.reasons {
+                    for r in &e.reasons {
+                        if !slot.reasons.contains(r) {
+                            slot.reasons.push(r.clone());
+                        }
+                    }
+                }
+                slot.hard |= e.hard;
+            }
+            let mut list: Vec<&stocknote_tailpick::BlackEntry> = entries.values().collect();
+            list.sort_by(|a, b| b.hard.cmp(&a.hard).then(a.code.cmp(&b.code)));
+            let hard = list.iter().filter(|e| e.hard).count();
+            println!(
+                "tailpick-blacklist {today} (未来 {days} 天解禁 · 近 {} 天业绩预告)",
+                stocknote_tailpick::blacklist::FORECAST_LOOKBACK_DAYS
+            );
+            for e in list.iter().take(40) {
+                println!(
+                    "  {} {} {}{}",
+                    e.code,
+                    e.name,
+                    if e.hard { "[排除] " } else { "[提示] " },
+                    e.reasons.join("；")
+                );
+            }
+            if list.len() > 40 {
+                println!("  … 其余 {} 只见 JSON", list.len() - 40);
+            }
+            println!("共 {} 只，其中硬排除 {hard} 只", list.len());
+            if let Some(p) = out {
+                let bl = stocknote_tailpick::Blacklist {
+                    updated: stocknote_tailpick::now_label(),
+                    date: today.clone(),
+                    entries,
+                };
+                let txt = serde_json::to_string_pretty(&bl)?;
+                std::fs::write(&p, txt)?;
+                println!("wrote {}", p.display());
             }
         }
         "tailpick-export" => {

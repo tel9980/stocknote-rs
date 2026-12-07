@@ -108,6 +108,7 @@
     <label>选股 <span style="font-weight:400;color:#888">— 买入价/卖出价 直接在这一列填，回车保存（只存在本机浏览器）</span></label>
     <div style="margin:0 0 8px"><button id="btn-tp-export" class="ghost" type="button">导出成交记录 CSV</button> <button id="btn-tp-clear" class="ghost" type="button">清空本机成交记录</button></div>
     <div class="status" style="margin:-4px 0 8px;color:#888">导出后在本机跑 <code>stocknote tailpick-import-fills --file 成交记录_YYYY-MM-DD.csv</code>，把浏览器里的成交价并进数据库，统计/回测/导出就都认它了（重复导入不会重复记账）。</div>
+    <div id="tp-black" style="margin:10px 0;padding:8px 10px;background:#fff8e1;border-left:3px solid #f9a825;font-size:13px;display:none"></div>
     <div style="overflow-x:auto"><table id="tp-picks"><thead><tr><th>编号</th><th>代码</th><th>名称</th><th>板块</th><th>信号价</th><th>评分</th><th>信号</th><th>买入条件</th><th>证伪条件</th><th>状态</th><th>买入价</th><th>卖出价</th><th>盈亏%</th><th>止损</th><th>建议股数</th><th>复核价</th></tr></thead><tbody></tbody></table></div>
   </div>
   <div class="card">
@@ -421,8 +422,26 @@ function renderPicks(picks){
     }
   }
 }
+function renderBlacklist(d){
+  // A filter nobody can audit is a filter nobody trusts: say which names the
+  // fundamental screen removed, not just that something was removed.
+  const box=document.getElementById('tp-black');
+  const rows=Array.isArray(d.blacklisted)?d.blacklisted:[];
+  box.textContent='';
+  if(!rows.length){ box.style.display='none'; return; }
+  box.style.display='';
+  const head=document.createElement('strong');
+  head.textContent='基本面排雷：已排除 '+rows.length+' 只（业绩爆雷 / 临近解禁）';
+  box.appendChild(head);
+  const ul=document.createElement('div');
+  ul.style.cssText='margin-top:4px;color:#7a5c00';
+  ul.textContent=rows.slice(0,8).map(r=>tpVal(r.code)+' '+tpVal(r.name)+'：'+(r.reasons||[]).join('；')).join('　|　')
+    +(rows.length>8?'　…':'' );
+  box.appendChild(ul);
+}
 function renderTailpick(d){
   lastTailpick=d;
+  renderBlacklist(d);
   document.getElementById('tp-updated').textContent=tpVal(d.updated);
   const gate=d.gate||{};
   const g=document.getElementById('tp-gate');
@@ -488,6 +507,7 @@ function tpReset(msg){
   document.getElementById('tp-empty').style.display='';
   document.getElementById('tp-data').style.display='none';
   document.getElementById('tp-due').textContent='';
+  document.getElementById('tp-black').style.display='none';
 }
 // A bare fetch() has no timeout: a blocked or black-holed host never rejects,
 // so `await` hangs forever and the panel sticks on "加载中…". Always race it

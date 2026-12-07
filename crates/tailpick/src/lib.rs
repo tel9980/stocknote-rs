@@ -6,10 +6,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 mod backtest;
+pub mod blacklist;
 mod kline;
 mod net;
 
 pub use backtest::*;
+pub use blacklist::{BlackEntry, Blacklist};
 pub use kline::*;
 pub use net::*;
 
@@ -449,6 +451,10 @@ pub struct TailpickOutput {
     pub stale: bool,
     /// signals with a buy fill but no sell fill (next-day sell reminder).
     pub pending_sells: Vec<PendingSell>,
+    /// Names inside the sectors we looked at that the fundamental filter vetoed.
+    /// Reported, not hidden: a filter nobody can audit is a filter nobody trusts.
+    #[serde(default)]
+    pub blacklisted: Vec<BlackEntry>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -502,6 +508,32 @@ fn trade_conditions(
     }
 }
 
+/// Blacklist for this run, memoised per process.
+///
+/// Live fetch when we are analysing today (the published file would be from
+/// yesterday); the published file otherwise, so a `--date` replay stays offline
+/// and reproducible.
+fn blacklist_for_today(date: &str, run_today: bool) -> Blacklist {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Blacklist> = OnceLock::new();
+    if !run_today {
+        return blacklist::load_blacklist().unwrap_or_default();
+    }
+    CACHE
+        .get_or_init(|| {
+            let bl = blacklist::build_blacklist(date, &now_label());
+            if bl.is_empty() {
+                // A silent empty list is indistinguishable from "nothing wrong
+                // today", so say which one it is.
+                eprintln!("NOTE: 基本面排雷清单为空（两个数据源都没返回可用数据）");
+            } else {
+                eprintln!("NOTE: 基本面排雷 {} 只（业绩爆雷/临近解禁）", bl.len());
+            }
+            bl
+        })
+        .clone()
+}
+
 pub fn pick_stocks(
     sector_constituents: &HashMap<String, Vec<(String, String)>>,
     klines: &HashMap<String, Vec<stocknote_review::Bar>>,
@@ -509,6 +541,7 @@ pub fn pick_stocks(
     sectors: &[Sector],
     max: usize,
     open_notional: f64,
+    blacklist: &Blacklist,
 ) -> Vec<Pick> {
     let cfg = stocknote_review::Config {
         s1: true,
@@ -528,6 +561,10 @@ pub fn pick_stocks(
         let mut rows: Vec<(stocknote_review::Row, String)> = Vec::new();
         for (code, name) in members {
             if !is_tradable(code, name) {
+                continue;
+            }
+            // 基本面排雷：今晚的业绩爆雷、明天的解禁，K 线看不出来。
+            if blacklist.get(code).is_some_and(|b| b.hard) {
                 continue;
             }
             let Some(bars) = klines.get(code) else {
@@ -1409,6 +1446,10 @@ pub fn run_analysis_on(extra: Option<AnalysisExtras>, date: &str) -> TailpickOut
     let _ = code_owner;
     let degraded_flag = degraded && !sectors.is_empty();
     let open_notional = extra.as_ref().map(|e| e.3).unwrap_or(0.0);
+    // Fundamental landmines: a loss warning published tonight or a lock-up
+    // expiring tomorrow. Built once per process; a failed fetch degrades to an
+    // empty list rather than blocking the 14:30 run.
+    let bl = blacklist_for_today(date, run_today);
     let mut picks = pick_stocks(
         &constituents,
         &klines,
@@ -1416,7 +1457,22 @@ pub fn run_analysis_on(extra: Option<AnalysisExtras>, date: &str) -> TailpickOut
         &sectors,
         3,
         open_notional,
+        &bl,
     );
+    // Only report vetoes that were actually in front of us.
+    let mut blacklisted: Vec<BlackEntry> = Vec::new();
+    for sec in &sectors {
+        if let Some(members) = constituents.get(&sec.code) {
+            for (code, _) in members {
+                if let Some(e) = bl.get(code) {
+                    if e.hard && !blacklisted.iter().any(|x| &x.code == code) {
+                        blacklisted.push(e.clone());
+                    }
+                }
+            }
+        }
+    }
+    blacklisted.sort_by(|a, b| a.code.cmp(&b.code));
     // P0-2: attach persisted signal ids so users can call tailpick-fill <id>.
     if let Some((ids, _, _, _)) = &extra {
         for p in &mut picks {
@@ -1450,6 +1506,7 @@ pub fn run_analysis_on(extra: Option<AnalysisExtras>, date: &str) -> TailpickOut
         stale: index_source == "snapshot" || breadth_source == "snapshot",
         // "local" breadth is same-day pipeline data: not stale, but not live.
         pending_sells: extra.as_ref().map(|e| e.2.clone()).unwrap_or_default(),
+        blacklisted,
     }
 }
 

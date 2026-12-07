@@ -197,11 +197,19 @@ fi
 # 2) 推送到 signal-data 的 out/tailpick.json（浅克隆，只改这一个文件）
 ensure_clone || { echo "ERROR: clone failed" >&2; exit 1; }
 cp /tmp/tailpick.json "$DATA/out/tailpick.json"
+# 基本面排雷清单：业绩爆雷 + 临近解禁。单独一个文件，失败不影响主信号发布。
+if cargo run -q -p stocknote-cli -- tailpick-blacklist --out /tmp/blacklist.json >/dev/null 2>&1; then
+  cp /tmp/blacklist.json "$DATA/out/blacklist.json"
+  echo "OK: blacklist.json $(python3 -c 'import json;print(len(json.load(open("/tmp/blacklist.json"))["entries"]))') 只"
+else
+  echo "NOTE: 基本面排雷清单生成失败，本次只发信号"
+fi
 health_json "ok" "publish" "" /tmp/tailpick.json > "$DATA/out/health.json"
 cd "$DATA"
 git config user.name  "tailpick-bot"
 git config user.email "tailpick-bot@users.noreply.github.com"
 git add out/tailpick.json out/health.json
+[ -f "$DATA/out/blacklist.json" ] && git add out/blacklist.json
 if ! git diff --cached --quiet; then
   git commit -q -m "chore: 尾盘选股信号 $(date +%F\ %H:%M)"
   if ! git push -q origin main; then

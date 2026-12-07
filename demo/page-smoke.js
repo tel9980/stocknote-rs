@@ -134,6 +134,12 @@ check(
   check('drift beyond the warn band is highlighted', /ck\.verdict!=='ok'/.test(html));
   check('pick table grew a check column', /<th>复核价<\/th>/.test(html) && /colSpan=16/.test(html));
 
+  // Fundamental landmines: the veto must be visible, otherwise a name that
+  // vanished from the list looks like a bug rather than a decision.
+  check('page renders the blacklist block', /function renderBlacklist\(/.test(html) && /id="tp-black"/.test(html));
+  check('blacklist names the removed stocks', /已排除 '\+rows\.length\+' 只/.test(html));
+  check('blacklist block is cleared on reset', /tp-black'\)\.style\.display='none'/.test(html));
+
   console.log(failed ? `\n❌ page smoke FAILED (${failed})` : '\n✅ page smoke PASSED');
   process.exit(failed ? 1 : 0);
 })();
