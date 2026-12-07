@@ -154,6 +154,10 @@ pub struct Sector {
     pub limitups: i64,
     pub continuity: i64,
     pub score: f64,
+    /// False when the sector list came from the local snapshot, which carries no
+    /// quote: `chg` is then a placeholder 0.0 and must not be shown as "flat".
+    #[serde(default)]
+    pub chg_live: bool,
 }
 
 /// 板块打分：涨幅 + 主力净流入（亿元）+ 涨停只数 + 近5日连续性。
@@ -168,6 +172,7 @@ pub fn rank_sectors(
         .filter_map(|v| {
             let code = v.get("f12")?.as_str()?.to_string();
             let name = v.get("f14")?.as_str()?.to_string();
+            let chg_live = v.get("f3").and_then(|x| x.as_f64()).is_some();
             let chg = v.get("f3").and_then(|x| x.as_f64()).unwrap_or(0.0) / 100.0;
             let flow_yi = v.get("f62").and_then(|x| x.as_f64()).unwrap_or(0.0) / 1e8;
             let limitups = *limitup_counts.get(&code).unwrap_or(&0);
@@ -180,6 +185,7 @@ pub fn rank_sectors(
                 flow_yi,
                 limitups,
                 continuity: cont,
+                chg_live,
                 score,
             })
         })
@@ -769,7 +775,12 @@ pub fn fallback_sectors_from_boards(
             "f62": 0,
         }));
     }
-    rank_sectors(&raw, limitup_counts, continuity)
+    let mut out = rank_sectors(&raw, limitup_counts, continuity);
+    // Snapshot boards carry no quote; mark it so the page prints "—" not 0.0%.
+    for s in &mut out {
+        s.chg_live = false;
+    }
+    out
 }
 
 /// Fetch one stock's daily bars: fqkline (前复权) first, plain kline fallback.
@@ -1575,6 +1586,17 @@ mod tests {
         let month = stats_from_trades("month", &trades);
         assert_eq!(month.trades, 2);
     }
+    #[test]
+    fn sector_flags_whether_the_quote_is_real() {
+        let raw = vec![
+            serde_json::json!({"f12":"BK1","f14":"有行情","f3":211,"f62":1e8}),
+            serde_json::json!({"f12":"BK2","f14":"无行情","f62":0}),
+        ];
+        let out = rank_sectors(&raw, &HashMap::new(), &HashMap::new());
+        assert!(out.iter().find(|s| s.code == "BK1").unwrap().chg_live);
+        assert!(!out.iter().find(|s| s.code == "BK2").unwrap().chg_live);
+    }
+
     #[test]
     fn rank_sectors_uses_continuity() {
         let raw: Vec<serde_json::Value> = serde_json::from_str(

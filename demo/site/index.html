@@ -354,8 +354,12 @@ function renderTailpick(d){
   document.getElementById('tp-empty').style.display=hasData?'none':'';
   document.getElementById('tp-data').style.display=hasData?'':'none';
   tpFillRows('tp-sectors',d.sectors,[
-    {fmt:x=>tpVal(x.code)},{fmt:x=>tpVal(x.name)},{fmt:x=>tpNum(x.chg)},
-    {fmt:x=>tpNum(x.flow_yi)},{fmt:x=>tpNum(x.limitups)},{fmt:x=>tpNum(x.continuity)},
+    {fmt:x=>tpVal(x.code)},{fmt:x=>tpVal(x.name)},
+    // chg_live=false means the list came from the offline snapshot: the 0.0 is a
+    // placeholder, and printing it as "flat" would be a lie.
+    {fmt:x=>x.chg_live===false?'—':tpNum(x.chg)},
+    {fmt:x=>x.chg_live===false?'—':tpNum(x.flow_yi)},
+    {fmt:x=>tpNum(x.limitups)},{fmt:x=>tpNum(x.continuity)},
     {fmt:x=>tpNum(x.score)}
   ]);
   tpFillRows('tp-picks',d.picks,[
