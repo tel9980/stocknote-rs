@@ -7,6 +7,7 @@ use std::collections::HashMap;
 
 mod backtest;
 pub mod blacklist;
+pub mod flow;
 mod kline;
 mod net;
 mod regime;
@@ -14,6 +15,7 @@ mod tags;
 
 pub use backtest::*;
 pub use blacklist::{BlackEntry, Blacklist};
+pub use flow::{fetch_float_shares, fetch_flow, FlowRow, HIGH_TURNOVER_PCT, MAIN_FLOW_THRESHOLD};
 pub use kline::*;
 pub use net::*;
 pub use regime::*;

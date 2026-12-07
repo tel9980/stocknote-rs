@@ -945,6 +945,65 @@ impl Database {
         )?;
         Ok((days, codes, first, last))
     }
+
+    /// Daily 主力净流入 (yuan) and 换手率 (%) per code. `turnover` is NULL when
+    /// the source that answered did not carry it.
+    pub fn upsert_fund_flow(
+        &mut self,
+        rows: &[(String, String, f64, Option<f64>)],
+    ) -> Result<usize> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut st = tx.prepare(
+                "INSERT INTO fund_flow (code,date,main_net,turnover) VALUES (?1,?2,?3,?4)
+                 ON CONFLICT(code,date) DO UPDATE SET
+                   main_net=excluded.main_net, turnover=excluded.turnover",
+            )?;
+            for (code, date, main, turn) in rows {
+                st.execute(params![code, date, main, turn])?;
+            }
+        }
+        tx.commit()?;
+        Ok(rows.len())
+    }
+
+    /// `(date, main_net, turnover)` oldest first.
+    pub fn fund_flow_for(&self, code: &str) -> Result<Vec<(String, f64, Option<f64>)>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT date,main_net,turnover FROM fund_flow WHERE code=?1 ORDER BY date")?;
+        let rows = st.query_map(params![code], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    /// Codes that already have flow data, so a sync can resume.
+    pub fn fund_flow_codes(&self) -> Result<Vec<String>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT code FROM fund_flow GROUP BY code ORDER BY code")?;
+        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    /// `(codes, rows, first_date, last_date)`.
+    pub fn fund_flow_stats(&self) -> Result<(usize, usize, String, String)> {
+        let (codes, rows, first, last) = self.conn.query_row(
+            "SELECT COUNT(DISTINCT code), COUNT(*), COALESCE(MIN(date),''), COALESCE(MAX(date),'')
+             FROM fund_flow",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as usize,
+                    r.get::<_, i64>(1)? as usize,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            },
+        )?;
+        Ok((codes, rows, first, last))
+    }
 }
 
 /// Drift DateTime = INTEGER milliseconds since epoch. Return the number as a
@@ -1178,6 +1237,14 @@ CREATE TABLE IF NOT EXISTS daily_bars (
   PRIMARY KEY (code, date)
 );
 CREATE INDEX IF NOT EXISTS idx_daily_bars_date ON daily_bars(date);
+
+CREATE TABLE IF NOT EXISTS fund_flow (
+  code     TEXT NOT NULL,
+  date     TEXT NOT NULL,
+  main_net REAL NOT NULL,
+  turnover REAL,
+  PRIMARY KEY (code, date)
+);
 "#;
 
 #[cfg(test)]
@@ -1521,5 +1588,34 @@ mod compat_tests {
         assert!(alias_exists);
         let assets_exists = db.has_column("note_assets", "close_date").unwrap();
         assert!(assets_exists);
+    }
+
+    #[test]
+    fn fund_flow_round_trips_and_upserts_by_code_and_date() {
+        let mut db = Database::open_in_memory().unwrap();
+        db.ensure_schema().unwrap();
+        db.upsert_fund_flow(&[
+            ("600519".into(), "2026-12-04".into(), 2.0e9, Some(0.46)),
+            ("600519".into(), "2026-12-03".into(), -1.5e8, None),
+        ])
+        .unwrap();
+        let rows = db.fund_flow_for("600519").unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, "2026-12-03", "rows must come back oldest first");
+        assert_eq!(rows[1].1, 2.0e9);
+        assert_eq!(rows[1].2, Some(0.46));
+        // A second sync of the same day replaces instead of duplicating.
+        db.upsert_fund_flow(&[("600519".into(), "2026-12-04".into(), 1.0e9, Some(0.5))])
+            .unwrap();
+        let rows = db.fund_flow_for("600519").unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].1, 1.0e9);
+        assert_eq!(db.fund_flow_codes().unwrap(), vec!["600519".to_string()]);
+        let (codes, n, first, last) = db.fund_flow_stats().unwrap();
+        assert_eq!((codes, n), (1, 2));
+        assert_eq!(
+            (first.as_str(), last.as_str()),
+            ("2026-12-03", "2026-12-04")
+        );
     }
 }

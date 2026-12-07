@@ -47,6 +47,8 @@ fn usage() {
     eprintln!("  stocknote backup [--db PATH] [--out FILE]  consistent snapshot (VACUUM INTO); keeps the last 7 by default");
     eprintln!("  stocknote tailpick-horizons [--universe=N | --codes=A,B] [--from=] [--to=] [--hold=1,3,5,10]  same signals, different exits");
     eprintln!("  stocknote tailpick-tags [--universe=N | --codes=A,B] [--from=] [--to=] [--hold=1,3,5] [--split]  backtest the pipeline's quant tags; --split halves the window");
+    eprintln!("  stocknote tailpick-tags ... [--flow]  add the three flow tags (主力大买/资金流出/高换手)");
+    eprintln!("  stocknote flow-sync [--codes=A,B | --warehouse] [--days=120] [--limit=N] [--force]  pull daily 资金流 + 换手率 into the DB");
     eprintln!(
         "  stocknote tailpick-halt [--reason=...]  stop publishing signals (manual kill switch)"
     );
@@ -107,6 +109,18 @@ fn signal_opts(
         }
     }
     (dir, base, near, limit, rest)
+}
+
+/// Read `--name=value` or `--name value`. The `=`-only form silently ignored a
+/// space-separated argument, which is how `--from 2026-09-01` ended up running
+/// the whole window instead of the requested one.
+fn flag_value(rest: &[String], name: &str) -> Option<String> {
+    let eq = format!("{name}=");
+    if let Some(v) = rest.iter().find_map(|a| a.strip_prefix(&eq)) {
+        return Some(v.to_string());
+    }
+    let pos = rest.iter().position(|a| a == name)?;
+    rest.get(pos + 1).cloned()
 }
 
 fn need<'a>(rest: &'a [String], what: &str) -> Result<&'a str, Box<dyn Error>> {
@@ -583,6 +597,97 @@ fn run_with_args(args: Vec<String>) -> R {
                 );
             }
         }
+        "flow-sync" => {
+            // 主力净流入 and 换手率 are the two inputs the daily-bar warehouse
+            // cannot supply, and they are what the last three pipeline tags need.
+            let days: usize = rest
+                .iter()
+                .find_map(|a| a.strip_prefix("--days="))
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(120);
+            let limit: usize = rest
+                .iter()
+                .find_map(|a| a.strip_prefix("--limit="))
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            let sleep_ms: u64 = rest
+                .iter()
+                .find_map(|a| a.strip_prefix("--sleep="))
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(200);
+            let force = rest.iter().any(|a| a == "--force");
+            let mut db = Database::open(&path)?;
+            db.ensure_schema()?;
+            let mut codes: Vec<String> = match rest.iter().find_map(|a| a.strip_prefix("--codes="))
+            {
+                Some(list) => list
+                    .split(',')
+                    .map(|c| c.trim().to_string())
+                    .filter(|c| stocknote_tailpick::is_tradable_board(c))
+                    .collect(),
+                None => {
+                    let mut c = db.daily_bar_codes(80)?;
+                    c.retain(|x| stocknote_tailpick::is_tradable_board(x));
+                    c
+                }
+            };
+            if !force {
+                // Resume: a sync that dies halfway should not refetch what it
+                // already stored.
+                let done: std::collections::HashSet<String> =
+                    db.fund_flow_codes()?.into_iter().collect();
+                codes.retain(|c| !done.contains(c));
+            }
+            if limit > 0 {
+                codes.truncate(limit);
+            }
+            let total = codes.len();
+            // 换手率 = 当日成交量 / 流通股本. 东财's historical-turnover endpoint is
+            // refused from this host while its flow endpoint works, so turnover is
+            // computed from the warehouse volume and a 腾讯 float-share snapshot.
+            let floats = stocknote_tailpick::fetch_float_shares(&codes);
+            println!(
+                "FLOW-SYNC codes={total} days={days} float_shares={}",
+                floats.len()
+            );
+            let (mut ok, mut fail) = (0usize, 0usize);
+            for (i, code) in codes.iter().enumerate() {
+                match stocknote_tailpick::fetch_flow(code, days) {
+                    Ok(rows) => {
+                        let volumes: std::collections::HashMap<String, f64> = db
+                            .daily_bars_for(code, "", "")
+                            .map(|v| v.into_iter().map(|b| (b.date, b.volume as f64)).collect())
+                            .unwrap_or_default();
+                        let float = floats.get(code).copied().filter(|f| *f > 0.0);
+                        let packed: Vec<(String, String, f64, Option<f64>)> = rows
+                            .iter()
+                            .map(|r| {
+                                let turnover =
+                                    r.turnover.or_else(|| match (float, volumes.get(&r.date)) {
+                                        (Some(f), Some(v)) => Some(v / f * 100.0),
+                                        _ => None,
+                                    });
+                                (code.clone(), r.date.clone(), r.main_net, turnover)
+                            })
+                            .collect();
+                        db.upsert_fund_flow(&packed)?;
+                        ok += 1;
+                    }
+                    Err(e) => {
+                        fail += 1;
+                        if fail <= 5 {
+                            eprintln!("  {code}: {e}");
+                        }
+                    }
+                }
+                if i % 25 == 0 {
+                    println!("  {}/{total} ok={ok} fail={fail}", i + 1);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
+            }
+            let (c, r, f, l) = db.fund_flow_stats()?;
+            println!("FLOW codes={c} rows={r} {f}..{l}  (this run ok={ok} fail={fail})");
+        }
         "tailpick-tags" => {
             // Same walk-forward as the picker, but over the pipeline's tags and
             // across several holding periods — the question is whether the
@@ -645,17 +750,26 @@ fn run_with_args(args: Vec<String>) -> R {
                     ),
                 }
             };
-            let from = rest
-                .iter()
-                .find_map(|a| a.strip_prefix("--from="))
-                .unwrap_or("2000-01-01");
-            let to = rest
-                .iter()
-                .find_map(|a| a.strip_prefix("--to="))
-                .unwrap_or("2100-12-31");
-            let holds: Vec<usize> = rest
-                .iter()
-                .find_map(|a| a.strip_prefix("--hold="))
+            // `--flow` swaps in the three tags that need 资金流/换手率. The data
+            // comes from the DB, so it needs a synced `flow-sync` first.
+            let use_flow = rest.iter().any(|a| a == "--flow");
+            let flow_map: std::collections::HashMap<String, Vec<(String, f64, Option<f64>)>> =
+                if use_flow {
+                    let db = Database::open(&path)?;
+                    db.ensure_schema()?;
+                    codes
+                        .iter()
+                        .filter_map(|c| db.fund_flow_for(c).ok().map(|v| (c.clone(), v)))
+                        .collect()
+                } else {
+                    std::collections::HashMap::new()
+                };
+            let flow_of = |code: &str| -> Vec<(String, f64, Option<f64>)> {
+                flow_map.get(code).cloned().unwrap_or_default()
+            };
+            let from = flag_value(&rest, "--from").unwrap_or_else(|| "2000-01-01".into());
+            let to = flag_value(&rest, "--to").unwrap_or_else(|| "2100-12-31".into());
+            let holds: Vec<usize> = flag_value(&rest, "--hold")
                 .map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect())
                 .unwrap_or_else(|| vec![1, 3, 5, 10]);
 
@@ -666,12 +780,26 @@ fn run_with_args(args: Vec<String>) -> R {
                 to,
                 holds
             );
-            println!(
-                "  不可回测（日线里没有这些数据）：{}",
-                stocknote_tailpick::UNTESTABLE_TAGS.join("、")
-            );
+            if use_flow {
+                println!(
+                    "  flow 覆盖 {}/{} 只（先跑 flow-sync 补数据）",
+                    flow_map.len(),
+                    codes.len()
+                );
+            } else {
+                println!(
+                    "  不可回测（日线里没有这些数据）：{}　用 --flow 换成资金流/换手率三个标签",
+                    stocknote_tailpick::UNTESTABLE_TAGS.join("、")
+                );
+            }
             for hold in holds.iter().copied() {
-                let rows = stocknote_tailpick::tag_backtest_with(&codes, from, to, hold, &bars_of);
+                let rows = if use_flow {
+                    stocknote_tailpick::tag_backtest_flow(
+                        &codes, &from, &to, hold, &bars_of, &flow_of,
+                    )
+                } else {
+                    stocknote_tailpick::tag_backtest_with(&codes, &from, &to, hold, &bars_of)
+                };
                 let base = rows.first().map(|r| r.baseline_avg).unwrap_or(0.0);
                 println!("  hold={hold} 天  基线 {base:+.3}%/笔");
                 for r in &rows {
@@ -682,15 +810,20 @@ fn run_with_args(args: Vec<String>) -> R {
                 }
             }
             let last = holds.last().copied().unwrap_or(1);
-            let rows = stocknote_tailpick::tag_backtest(&codes, from, to, last);
+            let rows = stocknote_tailpick::tag_backtest(&codes, &from, &to, last);
             println!("  {}", stocknote_tailpick::tag_verdict(&rows));
 
             if rest.iter().any(|a| a == "--split") {
                 // A full-period average can be carried entirely by one regime.
                 // Halving the window is the cheapest way to find out.
                 for hold in holds.iter().copied() {
-                    let parts =
-                        stocknote_tailpick::tag_split_with(&codes, from, to, hold, &bars_of);
+                    let parts = if use_flow {
+                        stocknote_tailpick::tag_split_flow(
+                            &codes, &from, &to, hold, &bars_of, &flow_of,
+                        )
+                    } else {
+                        stocknote_tailpick::tag_split_with(&codes, &from, &to, hold, &bars_of)
+                    };
                     if parts.is_empty() {
                         println!("  hold={hold} 天  分半样本不足，跳过");
                         continue;
@@ -1611,5 +1744,13 @@ mod tests {
     #[test]
     fn fills_csv_without_an_id_column_is_rejected() {
         assert!(parse_fills_csv("代码,买入价\n000521,77\n").is_err());
+    }
+    #[test]
+    fn flag_value_accepts_both_spellings() {
+        let eq = vec!["--from=2026-09-01".to_string()];
+        assert_eq!(flag_value(&eq, "--from").as_deref(), Some("2026-09-01"));
+        let spaced = vec!["--from".to_string(), "2026-09-01".to_string()];
+        assert_eq!(flag_value(&spaced, "--from").as_deref(), Some("2026-09-01"));
+        assert_eq!(flag_value(&spaced, "--to"), None);
     }
 }

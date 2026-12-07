@@ -325,6 +325,160 @@ pub fn tag_verdict(rows: &[TagStat]) -> String {
     )
 }
 
+/// The three pipeline tags a bar chart cannot express. They are testable now
+/// only because [`crate::flow`] supplies 主力净流入 and 换手率 per day.
+pub const FLOW_TAGS: [&str; 3] = ["主力大买", "资金流出", "高换手"];
+
+/// Tag a single day from flow data. `turnover` is `None` when only Sina
+/// answered, in which case 高换手 is simply not tagged (never guessed).
+pub fn flow_tags_at(main_net: f64, turnover: Option<f64>) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if main_net >= crate::MAIN_FLOW_THRESHOLD {
+        out.push("主力大买");
+    }
+    if main_net <= -crate::MAIN_FLOW_THRESHOLD {
+        out.push("资金流出");
+    }
+    if turnover.is_some_and(|t| t >= crate::HIGH_TURNOVER_PCT) {
+        out.push("高换手");
+    }
+    out
+}
+
+fn stat_rows(
+    per_tag: &std::collections::HashMap<&'static str, Vec<f64>>,
+    baseline: &[f64],
+    hold_days: usize,
+    tags: &[&'static str],
+) -> Vec<TagStat> {
+    let base_avg = if baseline.is_empty() {
+        0.0
+    } else {
+        baseline.iter().sum::<f64>() / baseline.len() as f64
+    };
+    let mut out: Vec<TagStat> = tags
+        .iter()
+        .map(|tag| {
+            let rs = per_tag.get(tag).cloned().unwrap_or_default();
+            let n = rs.len();
+            let wins = rs.iter().filter(|r| **r > 0.0).count();
+            let avg = if n == 0 {
+                0.0
+            } else {
+                rs.iter().sum::<f64>() / n as f64
+            };
+            TagStat {
+                tag: (*tag).to_string(),
+                hold_days,
+                trades: n,
+                win_rate: if n == 0 {
+                    0.0
+                } else {
+                    wins as f64 / n as f64 * 100.0
+                },
+                avg_return: avg,
+                baseline_avg: base_avg,
+                edge_vs_baseline: avg - base_avg,
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        b.edge_vs_baseline
+            .partial_cmp(&a.edge_vs_baseline)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    out
+}
+
+/// Flow-tag backtest. The baseline is every bar of the same codes in the same
+/// window, so a tag has to beat "buy any day" to count as an edge.
+pub fn tag_backtest_flow<F, G>(
+    codes: &[String],
+    from: &str,
+    to: &str,
+    hold_days: usize,
+    bars_of: &F,
+    flow_of: &G,
+) -> Vec<TagStat>
+where
+    F: Fn(&str) -> Option<Vec<stocknote_review::Bar>>,
+    G: Fn(&str) -> Vec<(String, f64, Option<f64>)>,
+{
+    let mut per_tag: std::collections::HashMap<&'static str, Vec<f64>> =
+        std::collections::HashMap::new();
+    let mut baseline: Vec<f64> = Vec::new();
+
+    for code in codes {
+        let Some(bars) = bars_of(code) else { continue };
+        let flow: std::collections::HashMap<String, (f64, Option<f64>)> = flow_of(code)
+            .into_iter()
+            .map(|(d, m, t)| (d, (m, t)))
+            .collect();
+        if flow.is_empty() {
+            continue;
+        }
+        for i in 1..bars.len().saturating_sub(hold_days) {
+            let exit = &bars[i + hold_days];
+            if exit.d.as_str() < from || exit.d.as_str() > to {
+                continue;
+            }
+            let Some(&(main, turn)) = flow.get(&bars[i].d) else {
+                continue;
+            };
+            let buy = bars[i].c * (1.0 + SLIPPAGE);
+            let sell = exit.c * (1.0 - SLIPPAGE);
+            if buy <= 0.0 {
+                continue;
+            }
+            let r = net_return_pct(buy, sell);
+            baseline.push(r);
+            for t in flow_tags_at(main, turn) {
+                per_tag.entry(t).or_default().push(r);
+            }
+        }
+    }
+    stat_rows(&per_tag, &baseline, hold_days, &FLOW_TAGS)
+}
+
+/// Same split-half test as [`tag_split_with`], for the flow tags.
+pub fn tag_split_flow<F, G>(
+    codes: &[String],
+    from: &str,
+    to: &str,
+    hold_days: usize,
+    bars_of: &F,
+    flow_of: &G,
+) -> Vec<SplitStat>
+where
+    F: Fn(&str) -> Option<Vec<stocknote_review::Bar>>,
+    G: Fn(&str) -> Vec<(String, f64, Option<f64>)>,
+{
+    let Some(mid) = midpoint(from, to) else {
+        return Vec::new();
+    };
+    let first = tag_backtest_flow(codes, from, &mid, hold_days, bars_of, flow_of);
+    let second = tag_backtest_flow(codes, &mid, to, hold_days, bars_of, flow_of);
+    let by_tag: std::collections::HashMap<&str, &TagStat> =
+        second.iter().map(|s| (s.tag.as_str(), s)).collect();
+    first
+        .iter()
+        .map(|a| {
+            let b = by_tag.get(a.tag.as_str());
+            let avg_second = b.map(|x| x.avg_return).unwrap_or(0.0);
+            let trades_second = b.map(|x| x.trades).unwrap_or(0);
+            SplitStat {
+                tag: a.tag.clone(),
+                hold_days,
+                trades_first: a.trades,
+                avg_first: a.avg_return,
+                trades_second,
+                avg_second,
+                flips: (a.avg_return > 0.0) != (avg_second > 0.0),
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
