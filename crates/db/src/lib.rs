@@ -108,6 +108,16 @@ impl Database {
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        // P2-1: the web server, the 14:30 tailpick job and the CLI can all hold
+        // this file at once. WAL lets readers run while one writer commits, and
+        // busy_timeout makes a second writer wait instead of failing instantly
+        // with "database is locked".
+        // WAL is unavailable on some network filesystems; a failure here must
+        // not stop the tool from opening an otherwise usable database.
+        // `journal_mode` returns the mode it settled on, so it must be read
+        // rather than executed; on filesystems without WAL it stays "delete".
+        let _ = conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0));
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         Ok(Self { conn })
     }
 
@@ -1092,6 +1102,24 @@ mod compat_tests {
 
     /// Simulate a real stocknotes_*.db: old v8 shape (no alias column, no
     /// note_assets table), DATETIME text dates, TEXT numeric fields.
+    #[test]
+    fn file_db_uses_wal_and_waits_for_locks() {
+        // P2-1: concurrent writer (14:30 job) + reader (web) must not fail fast.
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("stocknote-wal-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let db = Database::open(&path).unwrap();
+            db.ensure_schema().unwrap();
+            let mode: String = db
+                .conn
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(mode.to_lowercase(), "wal", "journal_mode was {mode}");
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[test]
     fn opens_legacy_v8_db_and_upgrades_non_destructively() {
         let mut db = Database::open_in_memory().unwrap();

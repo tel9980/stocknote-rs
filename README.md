@@ -66,6 +66,10 @@ stocknote tailpick-show --db /tmp/tailpick.db --period=month
 stocknote tailpick-backtest --codes=600000,000001 --from=2026-01-01 --to=2026-12-31
 # 补跑历史某天（14:30 任务失败后用）
 stocknote tailpick --db /tmp/tailpick.db --date 2026-12-07 --out /tmp/tailpick.json --force
+
+# 导出：CSV 供手工下单核对，或台账口径 JSON（人工确认后再并入公开台账）
+stocknote tailpick-export --db /tmp/tailpick.db --format=csv --out /tmp/picks.csv
+stocknote tailpick-export --db /tmp/tailpick.db --format=ledger --out /tmp/entries.json
 ```
 
 - 盈亏口径：**净收益 = (卖出/买入 - 1 - 双边万2.5佣金 - 卖出千1印花税) × 100%**；月末/年终按**卖出平仓日**归期。页面上统计直接来自本地 DB 的真实成交，不再写死为 0。`tailpick-show` 对未平仓信号用腾讯实时现价算浮盈，触及 -4% 止损价打 `STOP` 标记。
@@ -76,6 +80,12 @@ stocknote tailpick --db /tmp/tailpick.db --date 2026-12-07 --out /tmp/tailpick.j
 - 网络工具：`scripts/curl` 是仓库内置的最小 curl（系统无 curl、`/tmp` 会被清理），无需外部依赖。
 - 一键发布：`scripts/tailpick-publish.sh`（跑分析 + 把含真实统计/待卖提醒的 `tailpick.json` 推到 signal-data；flock 防并发、`json.tool` 校验、推送失败非零退出）。
 - 页面新鲜度：fp.1211.cc.cd「尾盘选股」只在 JSON 日期=今天且 `updated≥14:30` 时展示为今日信号，否则提示「等待 14:30 发布」，不把旧文件当今日结果。
+- 发布闸门（P0-3）：`date≠今天` / `stale=true` / `gate ok 但 0 picks` 三种情况拒绝推送并保留上一版，避免限流产出的空信号覆盖好数据。
+- 闸门分层（P1-4）：上证/深证 -2.0%，创业板指/科创50 -3.0%，中证500/1000 -2.5%，北证50 -3.5%；按 `跌幅/阈值` 归一化取最差，避免高波动指数日常波动误关。
+- 市场宽度（P1-1）：优先东财实时全A，失败改用本地 `px.json`（零网络），再退 `stats.json` 快照，来源写进 `breadth_source`。
+- 止损与仓位（P1-2）：止损 = 收盘 − 2×ATR，夹在 -1%..-8%；股数 = min(账户 1% 风险预算 / 每股风险, 账户 20% 仓位上限)，取整百股。
+- 回测真实性（P1-3）：买入加 +0.1% 滑点、卖出减 0.1%；涨停（主板 10%/创业科创 20%/北交所 30%）买不进、跌停卖不出的样本计入 `skipped_unfillable` 并剔除。
+- 分策略归因（P1-5）：回测输出 `by_strategy`，按 s1/s2/s3/s4 分别给胜率与盈亏因子。
 
 ## 本地 Web 界面
 
@@ -127,7 +137,10 @@ stocknote serve --db /tmp/demo.db --port 8765
 - `web`：页面/健康/404、股票/笔记读写、复盘引擎端到端。
 - `cli`：参数解析（db_path/signal_opts/need）、未知命令报错、help 干净退出。
 - `review`：13 组 golden 行为门禁（逐字节）。
-- `tailpick`：大盘闸门（大跌/宽度/正常）、板块排序、两种 K 线形状解析、盈亏统计。
+- `tailpick`：大盘闸门（大跌/宽度/正常 + 分层阈值）、板块排序、两种 K 线形状解析、盈亏统计、ATR 止损与风险预算仓位、回测成交过滤与分策略归因、导出 CSV/台账 JSON。
+- `db`：schema 幂等迁移、老库 v8 兼容、事务化批量改价、WAL + busy_timeout（web/定时任务/CLI 并发写不锁死）、成交合法性校验。
+- `web`：本地 HTTP 壳（读超时 30s、API token、写接口、XSS 安全渲染）。
+- `wasm`：浏览器引擎，报告日期从数据推导，缺省不再回退固定常量。
 
 ## 路线
 

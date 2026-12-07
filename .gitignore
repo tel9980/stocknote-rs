@@ -1,3 +1,6 @@
 /target
 *.db
 /core
+
+# Cloudflare Pages deploy cache (local only)
+demo/site/.wrangler/

@@ -2,10 +2,10 @@
 //! record → replay → gate: re-run every recorded case against the Rust port
 //! and fail if any behavior differs. Mirrors rust-anything's `gate` semantics.
 
-#[path = "../src/lib.rs"]
-mod engine;
-#[path = "../src/json.rs"]
-mod json;
+// The gate now links the crate itself instead of re-including its sources,
+// so there is exactly one compiled copy of the engine per build.
+use stocknote_review as engine;
+use stocknote_review::json;
 
 use engine::{analyze, atr, build_report, parse_csv, rsi_wilder, sma, Bar, Config, Stock};
 use json::Json;

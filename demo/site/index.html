@@ -1,0 +1,420 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>融合原型 · 台账股票复盘</title>
+<style>
+  :root { --bg:#0f1115; --card:#191d26; --line:#2a3040; --fg:#e8eaf0; --dim:#9aa3b5; --hi:#4da3ff; --up:#ef5350; --down:#26a69a; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; padding:16px; }
+  h1 { font-size:18px; margin:0 0 4px; }
+  .sub { color:var(--dim); font-size:12px; margin-bottom:16px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px; margin-bottom:12px; }
+  .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+  button { background:var(--hi); color:#fff; border:0; border-radius:6px; padding:8px 14px; cursor:pointer; font-size:13px; }
+  button:disabled { opacity:.5; cursor:wait; }
+  button.green { background:#2c8a52; }
+  button.grey { background:#3a3f52; }
+  textarea { width:100%; min-height:130px; background:#0b0d12; color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:10px; font:12px/1.5 ui-monospace,Menlo,Consolas,monospace; resize:vertical; }
+  label { color:var(--dim); font-size:12px; }
+  table { width:100%; border-collapse:collapse; font-size:12px; }
+  th,td { text-align:left; padding:7px 8px; border-bottom:1px solid var(--line); white-space:nowrap; }
+  th { color:var(--dim); font-weight:500; }
+  .sig { color:var(--hi); }
+  .score { font-weight:700; }
+  .up { color:var(--up); } .down { color:var(--down); }
+  #report { white-space:pre-wrap; font-size:12px; line-height:1.7; color:#cfd6e4; }
+  code { color:var(--hi); }
+  .status { color:var(--dim); font-size:12px; }
+  .status.ok { color:#66bb6a; }
+  .notice { background:#15251a; border:1px solid #2c5a38; color:#b7e2c1; border-radius:8px; padding:10px 12px; margin-bottom:12px; font-size:12px; }
+  .notice b { color:#7fd694; }
+  a { color:var(--hi); }
+  .tabs { display:flex; gap:6px; margin-bottom:14px; border-bottom:1px solid var(--line); }
+  button.tab { background:#3a3f52; color:var(--dim); border-radius:6px 6px 0 0; }
+  button.tab.active { background:var(--hi); color:#fff; }
+  .gate { border-radius:8px; padding:10px 12px; margin-bottom:12px; font-size:13px; }
+  .gate.ok { background:#15251a; border:1px solid #2c5a38; color:#b7e2c1; }
+  .gate.bad { background:#2a1618; border:1px solid #5a2c30; color:#f0b7bb; }
+  td.wrap { white-space:normal; max-width:260px; }
+  .empty { color:var(--dim); font-size:13px; padding:6px 0; }
+</style>
+</head>
+<body>
+<div class="tabs">
+  <button id="tab-fupan" class="tab active" type="button">复盘引擎</button>
+  <button id="tab-tailpick" class="tab" type="button">尾盘选股</button>
+</div>
+
+<div id="section-fupan">
+<div class="notice"><b>数据不出浏览器</b>：粘贴 CSV 或点「载入台账股票」，全部计算在本机浏览器里完成，不上传、不落库。</div>
+<h1>台账股票复盘 · 多策略筛选 + 自动复盘报告</h1>
+<div class="sub">stock_notes 壳 · Rust 复盘引擎 · WebAssembly 接缝 · 全部本地离线。数据源：<a href="https://ag.1211.cc.cd/#ledger" target="_blank" rel="noopener">Signal 台账</a>。</div>
+
+<div class="card">
+  <div class="row" style="justify-content:space-between">
+    <div><label>引擎状态：</label><span id="status" class="status">加载中…</span></div>
+    <div class="row">
+      <button id="btn-ledger" class="green" disabled>载入台账股票</button>
+      <button id="btn-sample" disabled>载入样例</button>
+      <button id="btn-run" disabled>运行复盘 (Ctrl+Enter)</button>
+      <button id="btn-copy" disabled>复制报告</button>
+      <button id="btn-csv" disabled>下载数据</button>
+    </div>
+  </div>
+  <div id="load-status" class="status" style="margin-top:8px">正在读取台账里的股票…</div>
+</div>
+
+<div class="card">
+  <label>日线数据（CSV，列：date,code,name,open,high,low,close,volume）</label>
+  <textarea id="csv" spellcheck="false"></textarea>
+</div>
+
+<div class="card">
+  <label>策略参数（JSON）</label>
+  <textarea id="cfg" spellcheck="false" style="min-height:70px">{"s1":true,"s2":true,"s3":true,"s4":true,"volRatio":1.2,"rsiLow":35,"rsiHigh":70,"atrMax":4.5}</textarea>
+</div>
+
+<div class="card">
+  <div id="result-meta" class="status">—</div>
+  <div style="overflow-x:auto"><table id="tbl"><thead><tr><th>代码</th><th>名称</th><th>收盘</th><th>涨跌%</th><th>RSI</th><th>量比</th><th>信号</th><th>评分</th></tr></thead><tbody></tbody></table></div>
+</div>
+
+<div class="card">
+  <label>自动复盘报告（Markdown）</label>
+  <div id="report">—</div>
+</div>
+</div><!-- /section-fupan -->
+
+<div id="section-tailpick" style="display:none">
+<div class="card">
+  <div class="row" style="justify-content:space-between">
+    <div><label>更新时间：</label><span id="tp-updated" class="status">—</span></div>
+    <div class="row">
+      <button id="tp-refresh" type="button">刷新</button>
+      <span id="tp-status" class="status">—</span>
+    </div>
+  </div>
+</div>
+<div id="tp-gate" class="gate" style="display:none"></div>
+<div id="tp-empty" class="empty">暂无信号</div>
+<div id="tp-data" style="display:none">
+  <div class="card">
+    <label>板块</label>
+    <div style="overflow-x:auto"><table id="tp-sectors"><thead><tr><th>代码</th><th>名称</th><th>涨跌%</th><th>净流入(亿)</th><th>涨停数</th><th>连板</th><th>评分</th></tr></thead><tbody></tbody></table></div>
+  </div>
+  <div class="card">
+    <label>选股</label>
+    <div style="overflow-x:auto"><table id="tp-picks"><thead><tr><th>编号</th><th>代码</th><th>名称</th><th>板块</th><th>信号价</th><th>评分</th><th>信号</th><th>买入条件</th><th>证伪条件</th><th>状态</th><th>买入价</th><th>卖出价</th><th>盈亏%</th><th>止损</th><th>建议股数</th></tr></thead><tbody></tbody></table></div>
+  </div>
+  <div class="card">
+    <label>回测统计</label>
+    <div id="tp-stats" class="status">—</div>
+    <div id="tp-due" class="status" style="color:#a60"></div>
+  </div>
+</div>
+</div><!-- /section-tailpick -->
+
+<script>
+// ── raw WASM ABI wrapper ──
+let wasm = null;
+async function init() {
+  const bytes = await fetch('review_engine.wasm').then(r => r.arrayBuffer());
+  const { instance } = await WebAssembly.instantiate(bytes, {});
+  wasm = instance.exports;
+  document.getElementById('status').textContent = `就绪（WASM ${bytes.byteLength} 字节）`;
+  document.getElementById('status').classList.add('ok');
+  ['btn-ledger','btn-sample','btn-run','btn-copy','btn-csv'].forEach(id=>document.getElementById(id).disabled=false);
+  loadLedger();   // 自动载入台账股票
+}
+function localNow(){
+  const d=new Date(),p=n=>String(n).padStart(2,'0');
+  return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+function lastDataDate(csv){
+  let last='';
+  for(const ln of csv.split(/\r?\n/)){
+    if(!ln||ln.startsWith('date'))continue;
+    const d=ln.split(',')[0].trim();
+    if(/^\d{4}-\d{2}-\d{2}$/.test(d)&&d>last)last=d;
+  }
+  return last;
+}
+function review(input) {
+  const { memory, alloc, dealloc, review } = wasm;
+  const b = new TextEncoder().encode(JSON.stringify(input));
+  const p = alloc(b.length);
+  new Uint8Array(memory.buffer).set(b, p);
+  const packed = review(p, b.length);
+  const op = Number(packed >> 32n), ol = Number(packed & 0xffffffffn);
+  if (!op || !ol) throw new Error('引擎返回空结果');
+  const out = new TextDecoder().decode(new Uint8Array(memory.buffer, op, ol));
+  dealloc(p, b.length); dealloc(op, ol);
+  return JSON.parse(out);
+}
+// ── 从 Signal 台账 + kline 生成复盘 CSV ──
+const SIG = 'https://ag.1211.cc.cd/sig/';
+// P0-4: remember where the CSV came from so the report footnote is truthful.
+// The engine emits a fixed "示例数据为随机生成" line for its sample dataset;
+// when real ledger data is loaded that line would be a lie, so we swap it.
+let dataSource = 'sample';
+async function loadLedger() {
+  const st = document.getElementById('load-status');
+  st.textContent = '正在读取台账…';
+  try {
+    const led = await (await fetch(SIG+'ledger.json')).json();
+    const entries = led.entries || [];
+    if (!entries.length) throw new Error('台账为空');
+    st.textContent = `台账 ${entries.length} 只，正在取日线…`;
+    const lines = ['date,code,name,open,high,low,close,volume'];
+    let ok = 0;
+    for (const e of entries) {
+      const code = String(e.code||'').slice(-6);
+      try {
+        const k = await (await fetch(SIG+'kline/'+code+'.json')).json();
+        for (const b of (k.bars||[])) {
+          // bars: [date, open, high, low, close, volume]
+          lines.push([b[0], code, e.name||code, b[1], b[2], b[3], b[4], b[5]].join(','));
+        }
+        ok++;
+      } catch(err) { /* 单只失败就跳过 */ }
+    }
+    if (!ok) throw new Error('日线数据都没取到');
+    document.getElementById('csv').value = lines.join('\n');
+    dataSource = 'ledger';
+    st.textContent = `✅ 已载入台账 ${ok} 只票 · ${lines.length-1} 根日线，点「运行复盘」`;
+  } catch(err) {
+    st.textContent = '❌ 读取台账失败：'+err.message+'（可点「载入样例」）';
+  }
+}
+// ── 内置样例 ──
+function loadSample() {
+  const ta = document.getElementById('csv');
+  if (!ta.value.trim()) ta.value = sampleCSV();
+  dataSource = 'sample';
+  document.getElementById('load-status').textContent = '样例已载入（120 天 × 10 只），点「运行复盘」';
+}
+function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;};}
+function sampleCSV() {
+  const S=[
+    ['603986','兆易创新','A',120],['002371','北方华创','A',390],['688981','中芯国际','A',88],
+    ['603501','韦尔股份','A',135],['688008','澜起科技','A',72],['00700','腾讯控股','HK',520],
+    ['03690','美团','HK',158],['00981','中芯国际(H)','HK',52],['01810','小米集团','HK',28],['01024','快手','HK',48]
+  ];
+  const lines=['date,code,name,open,high,low,close,volume'];
+  const days=120;
+  const end=Date.UTC(2026,9,21);
+  const dates=[]; for(let i=0;i<days;i++) dates.push(new Date(end-(days-1-i)*86400000).toISOString().slice(0,10));
+  S.forEach(([code,name,market,p0],idx)=>{
+    const r=mulberry32(1000+idx*77);
+    let px=p0*(0.75+r()*0.2);
+    const trend=(r()-0.45)*0.004;
+    for(let i=0;i<days;i++){
+      const vol=0.018+r()*0.012;
+      const drift=trend+(r()-0.5)*vol;
+      const o=px; px=px*(1+drift);
+      const c=px*(1+(r()-0.5)*vol*0.6);
+      const h=Math.max(o,c)*(1+r()*vol*0.5);
+      const l=Math.min(o,c)*(1-r()*vol*0.5);
+      const v=Math.round((1.2e6+r()*2.4e6)*(1+Math.abs(drift)*25));
+      lines.push(`${dates[i]},${code},${name},${o.toFixed(2)},${h.toFixed(2)},${l.toFixed(2)},${c.toFixed(2)},${v}`);
+    }
+  });
+  return lines.join('\n');
+}
+function run() {
+  const btn=document.getElementById('btn-run'); btn.disabled=true;
+  try {
+    const csv=document.getElementById('csv').value;
+    if (!csv.trim()) throw new Error('请先载入数据');
+    const cfg=JSON.parse(document.getElementById('cfg').value);
+    cfg.date=lastDataDate(csv)||cfg.date||localNow().slice(0,10);
+    cfg.now=cfg.now||localNow();
+    const t0=performance.now();
+    // WASM 从顶层读 date/now，不是从 cfg 里读
+    const r=review({csv,cfg,date:cfg.date,now:cfg.now});
+    const ms=(performance.now()-t0).toFixed(1);
+    document.getElementById('result-meta').textContent=`筛选 ${r.count} 只 · 引擎耗时 ${ms} ms（本地 WASM，无网络）`;
+    renderTable(r.rows);
+    const shown=withProvenance(r.report,cfg.date);
+    document.getElementById('report').textContent=shown;
+    window.__lastReport=shown;
+    document.getElementById('report').scrollIntoView({behavior:'smooth', block:'nearest'});
+  } catch(e) {
+    document.getElementById('result-meta').textContent='❌ '+e.message;
+  } finally { btn.disabled=false; }
+}
+// P0-4: the engine's disclaimer is written for its random sample dataset.
+// Replace it with the real provenance whenever the numbers came from live data.
+function withProvenance(report,date){
+  if(dataSource!=='ledger') return report;
+  return report.replace(
+    '- 示例数据为随机生成，仅用于功能演示；实盘请接入真实行情（如富途 OpenAPI）。',
+    `- 数据来源：Signal 台账 + 实时日线，最新交易日 ${date}；指标仅反映历史价量特征。`);
+}
+// P0-4: build cells with textContent. CSV values are user-supplied text; using
+// innerHTML here would let a crafted stock name inject markup into the page.
+function renderTable(rows){
+  const tb=document.querySelector('#tbl tbody'); tb.textContent='';
+  for(const r of rows){
+    const tr=document.createElement('tr');
+    const cell=(text,cls)=>{
+      const td=document.createElement('td');
+      td.textContent=String(text);
+      if(cls) td.className=cls;
+      tr.appendChild(td);
+    };
+    cell(r.code);
+    cell(r.name);
+    cell(r.close);
+    cell(r.pct.toFixed(2), r.pct>=0?'up':'down');
+    cell(r.rsi??'-');
+    cell(r.vRatio.toFixed(2));
+    cell((r.sigNames||[]).join(' / ')||'-','sig');
+    cell(r.score,'score');
+    tb.appendChild(tr);
+  }
+}
+document.getElementById('btn-ledger').onclick=loadLedger;
+document.getElementById('btn-sample').onclick=loadSample;
+document.getElementById('btn-run').onclick=run;
+document.getElementById('csv').addEventListener('keydown',e=>{
+  if((e.ctrlKey||e.metaKey)&&e.key==='Enter'){e.preventDefault();run();}
+});
+document.getElementById('btn-copy').onclick=async()=>{
+  try{ await navigator.clipboard.writeText(window.__lastReport||''); alert('报告已复制'); }
+  catch(e){ alert('复制失败：'+e.message); }
+};
+document.getElementById('btn-csv').onclick=()=>{
+  const text=document.getElementById('csv').value;
+  const blob=new Blob([text],{type:'text/csv;charset=utf-8'});
+  const url=URL.createObjectURL(blob);
+  const a=document.createElement('a'); a.href=url; a.download='ledger_daily.csv'; a.click();
+  URL.revokeObjectURL(url);
+};
+// ── 尾盘选股 ──
+const TP_URLS=[
+  'https://ag.1211.cc.cd/sig/tailpick.json',
+  'https://raw.githubusercontent.com/tel9980/signal-data/main/out/tailpick.json'
+];
+function showTab(which){
+  const isTail=which==='tailpick';
+  document.getElementById('section-fupan').style.display=isTail?'none':'';
+  document.getElementById('section-tailpick').style.display=isTail?'':'none';
+  document.getElementById('tab-fupan').classList.toggle('active',!isTail);
+  document.getElementById('tab-tailpick').classList.toggle('active',isTail);
+  if(isTail) loadTailpick();
+}
+document.getElementById('tab-fupan').onclick=()=>showTab('fupan');
+document.getElementById('tab-tailpick').onclick=()=>showTab('tailpick');
+document.getElementById('tp-refresh').onclick=loadTailpick;
+function tpVal(v){ return (v===null||v===undefined||v==='')?'-':String(v); }
+function tpNum(v){ return (typeof v==='number'?String(v):tpVal(v)); }
+function tpCell(text,cls){
+  const td=document.createElement('td'); td.textContent=text;
+  if(cls) td.className=cls;
+  return td;
+}
+function tpFillRows(tableId,items,cols){
+  const tb=document.querySelector('#'+tableId+' tbody'); tb.textContent='';
+  if(!Array.isArray(items)||!items.length){
+    const tr=document.createElement('tr'); const td=tpCell('暂无数据'); td.colSpan=cols; tr.appendChild(td); tb.appendChild(tr); return;
+  }
+  for(const it of items){
+    const tr=document.createElement('tr');
+    for(const c of cols) tr.appendChild(tpCell(c.fmt(it),c.cls));
+    tb.appendChild(tr);
+  }
+}
+function renderTailpick(d){
+  document.getElementById('tp-updated').textContent=tpVal(d.updated);
+  const gate=d.gate||{};
+  const g=document.getElementById('tp-gate');
+  g.textContent=''; g.style.display='';
+  const strong=document.createElement('strong');
+  strong.textContent=gate.ok===true?'可交易':'大盘大跌·今日不交易';
+  g.appendChild(strong);
+  if(gate.reason){ const span=document.createElement('span'); span.textContent=' · '+String(gate.reason); g.appendChild(span); }
+  if(d.degraded===true){ const b=document.createElement('em'); b.style.cssText='color:#a60;font-style:normal;margin-left:8px'; b.textContent='⚠ 数据源降级（本地板块兜底）'; g.appendChild(b); }
+  if(d.stale===true || gate.index_source==='snapshot' || gate.breadth_source==='snapshot'){
+    const b=document.createElement('em'); b.style.cssText='color:#a60;font-style:normal;margin-left:8px';
+    b.textContent='⚠ 非实时数据（指数:'+tpVal(gate.index_source)+' 宽度:'+tpVal(gate.breadth_source)+'）';
+    g.appendChild(b);
+  }
+  if(Array.isArray(gate.indices)&&gate.indices.length){
+    const line=document.createElement('div'); line.style.fontSize='12px'; line.style.marginTop='4px';
+    line.textContent=gate.indices.map(i=>`${tpVal(i.name)} ${tpNum(i.last)} (${tpNum(i.chg)}%)`).join(' ｜ ')+
+      (gate.up!=null||gate.down!=null?`　涨 ${tpVal(gate.up)} / 跌 ${tpVal(gate.down)}`:'');
+    g.appendChild(line);
+  }
+  g.classList.toggle('ok',gate.ok===true);
+  g.classList.toggle('bad',gate.ok!==true);
+  const hasData=(Array.isArray(d.sectors)&&d.sectors.length)||(Array.isArray(d.picks)&&d.picks.length);
+  document.getElementById('tp-empty').style.display=hasData?'none':'';
+  document.getElementById('tp-data').style.display=hasData?'':'none';
+  tpFillRows('tp-sectors',d.sectors,[
+    {fmt:x=>tpVal(x.code)},{fmt:x=>tpVal(x.name)},{fmt:x=>tpNum(x.chg)},
+    {fmt:x=>tpNum(x.flow_yi)},{fmt:x=>tpNum(x.limitups)},{fmt:x=>tpNum(x.continuity)},
+    {fmt:x=>tpNum(x.score)}
+  ]);
+  tpFillRows('tp-picks',d.picks,[
+    {fmt:x=>x.signal_id!=null?'#'+x.signal_id:'-'},
+    {fmt:x=>tpVal(x.code)},{fmt:x=>tpVal(x.name)},{fmt:x=>tpVal(x.sector)},
+    {fmt:x=>tpNum(x.signal_price)},{fmt:x=>tpNum(x.score)},
+    {fmt:x=>Array.isArray(x.signals)&&x.signals.length?x.signals.map(tpVal).join(' / '):'-'},
+    {fmt:x=>tpVal(x.buy_conditions),cls:'wrap'},
+    {fmt:x=>tpVal(x.falsify),cls:'wrap'},
+    {fmt:x=>tpVal(x.status)},{fmt:x=>tpNum(x.buy_price)},{fmt:x=>tpNum(x.sell_price)},
+    {fmt:x=>tpNum(x.pnl_pct)},{fmt:x=>tpNum(x.stop_loss)},{fmt:x=>tpNum(x.suggested_shares)}
+  ]);
+  const s=d.stats||{};
+  document.getElementById('tp-stats').textContent=
+    `周期 ${tpVal(s.period)} ｜ 交易 ${tpNum(s.trades)} ｜ 盈利 ${tpNum(s.wins)} ｜ 亏损 ${tpNum(s.losses)} ｜ 胜率 ${tpNum(s.win_rate)} ｜ 盈亏比 ${tpNum(s.profit_factor)} ｜ 平均收益 ${tpNum(s.avg_return)}`;
+  const due=document.getElementById('tp-due');
+  due.textContent='';
+  if(Array.isArray(d.pending_sells)&&d.pending_sells.length){
+    due.textContent='待卖出：'+d.pending_sells.map(p=>`#${p.signal_id} ${p.code} ${p.name} 买${p.buy_price}(${p.buy_date})`).join(' ｜ ');
+  }
+}
+function tpReset(msg){
+  document.getElementById('tp-updated').textContent='—';
+  document.getElementById('tp-status').textContent=msg;
+  document.getElementById('tp-gate').style.display='none';
+  document.getElementById('tp-empty').style.display='';
+  document.getElementById('tp-data').style.display='none';
+  document.getElementById('tp-due').textContent='';
+}
+async function loadTailpick(){
+  const st=document.getElementById('tp-status'); st.textContent='加载中…';
+  let d=null,err=null;
+  for(const url of TP_URLS){
+    try{
+      const r=await fetch(url+(url.includes('?')?'&':'?')+'t='+Date.now());
+      if(!r.ok) throw new Error('HTTP '+r.status);
+      d=await r.json(); err=null; break;
+    }catch(e){ err=e; }
+  }
+  if(!d||!d.updated){ tpReset('暂无信号'); return; }
+  // P0-4: today's 14:30 signal only — never present a stale file as today's result.
+  const now=new Date();
+  const today=new Date(now.getFullYear(),now.getMonth(),now.getDate());
+  const dstr=String(d.date||'');
+  const [dy,dm,dd]=dstr.split('-').map(Number);
+  const signalDay=new Date(dy,dm-1,dd);
+  const isToday=signalDay.getTime()===today.getTime();
+  const hhmm=String(d.updated||'').slice(11,16);
+  const after1430=hhmm>='14:30';
+  if(!isToday || !after1430){
+    tpReset('等待 14:30 发布 / 今日信号未生成（当前文件 '+tpVal(d.date)+' '+tpVal(d.updated)+'）');
+    return;
+  }
+  st.textContent='已加载';
+  try{ renderTailpick(d); }
+  catch(e){ tpReset('数据格式异常：'+e.message); }
+}
+loadTailpick(); // 页面加载时预取尾盘选股信号
+init().catch(e=>{document.getElementById('status').textContent='❌ '+e.message;});
+</script>
+</body>
+</html>

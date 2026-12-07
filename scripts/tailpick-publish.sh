@@ -49,6 +49,31 @@ cd "$ROOT"
 cargo run -q -p stocknote-cli -- tailpick --db "$DB" --out /tmp/tailpick.json --force
 python3 -m json.tool /tmp/tailpick.json >/dev/null || { echo "ERROR: generated JSON invalid"; exit 1; }
 
+# P0-3: freshness gate. A rate-limited run still produces *valid* JSON with
+# zero sectors, zero picks and stale=true; publishing that would wipe a good
+# signal set and show an empty board. Refuse and keep the last good version.
+GATE_MSG="$(python3 - "$TODAY" <<'JSONGATE'
+import json, sys
+today = sys.argv[1]
+d = json.load(open('/tmp/tailpick.json'))
+problems = []
+if d.get('date') != today:
+    problems.append("date=%s != today %s" % (d.get('date'), today))
+if d.get('stale'):
+    problems.append('stale=true (snapshot fallback, not live data)')
+picks = d.get('picks') or []
+gate = d.get('gate') or {}
+if gate.get('ok') and not picks:
+    problems.append('gate open but 0 picks')
+print('; '.join(problems))
+JSONGATE
+)"
+if [ -n "$GATE_MSG" ]; then
+  echo "SKIP: 数据不完整，保留上一版信号 — $GATE_MSG"
+  cp /tmp/tailpick.json "/tmp/tailpick.rejected.$(date +%Y%m%d%H%M%S).json"
+  exit 0
+fi
+
 # 2) 推送到 signal-data 的 out/tailpick.json（浅克隆，只改这一个文件）
 rm -rf "$DATA"
 git clone --depth 1 -q https://github.com/tel9980/signal-data.git "$DATA"

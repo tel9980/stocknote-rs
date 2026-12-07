@@ -11,6 +11,10 @@
 #![allow(clippy::unnecessary_sort_by)]
 #![allow(dead_code)]
 
+/// Minimal zero-dependency JSON reader/writer shared by the golden gate and the
+/// WASM shell, so both parse input exactly the same way.
+pub mod json;
+
 #[derive(Clone, Debug)]
 pub struct Bar {
     pub d: String,

@@ -27,6 +27,19 @@ pub struct Gate {
 
 /// 大盘大跌闸门：主要指数任一跌超 -2%，或全市场下跌家数占比 > 80%。
 /// 阈值集中在这里，便于按风险偏好调整。
+/// P1-4: a single -2% line misfires, because 北证50 routinely swings 3% while
+/// 上证 rarely does. Each index is judged against its own normal daily range,
+/// so the gate only closes when that index is genuinely out of character.
+pub fn index_threshold(name: &str) -> f64 {
+    match name {
+        "北证50" | "北证50指数" => -3.5,
+        n if n.contains("创业板") => -3.0,
+        n if n.contains("科创") => -3.0,
+        n if n.contains("中证1000") || n.contains("中证500") => -2.5,
+        _ => -2.0,
+    }
+}
+
 pub fn market_gate(
     indices: &[(String, f64)],
     up: i64,
@@ -34,12 +47,15 @@ pub fn market_gate(
     index_source: &str,
     breadth_source: &str,
 ) -> Gate {
-    let mut worst = None;
-    let mut worst_name = String::new();
+    // Compare each index against its own threshold, normalized to a 0..1
+    // "how far past the line" score, so a -3.6% 北证50 does not outrank a
+    // -2.2% 上证 just because the raw number is larger.
+    let mut worst: Option<(f64, String, f64)> = None;
     for (name, chg) in indices {
-        if worst.is_none_or(|w| *chg < w) {
-            worst = Some(*chg);
-            worst_name = name.clone();
+        let limit = index_threshold(name);
+        let ratio = chg / limit; // >1.0 means past the line
+        if worst.as_ref().is_none_or(|(r, _, _)| ratio > *r) {
+            worst = Some((ratio, name.clone(), limit));
         }
     }
     let total = up + down;
@@ -49,7 +65,14 @@ pub fn market_gate(
         0.0
     };
     let (ok, reason) = match worst {
-        Some(chg) if chg <= -2.0 => (false, format!("{worst_name} 跌 {chg:.2}%（阈值 -2%）")),
+        Some((ratio, name, limit)) if ratio >= 1.0 => {
+            let chg = indices
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, c)| *c)
+                .unwrap_or(0.0);
+            (false, format!("{name} 跌 {chg:.2}%（阈值 {limit:.1}%）"))
+        }
         _ if down_ratio > 0.8 => (
             false,
             format!("下跌占比 {:.0}%（阈值 80%）", down_ratio * 100.0),
@@ -377,9 +400,7 @@ pub fn pick_stocks(
             // Compute strategy text before moving row's String fields into Pick.
             let buy_conditions = trade_conditions(&row, &cfg, true);
             let falsify = trade_conditions(&row, &cfg, false);
-            let stop_loss = row.close * 0.96; // default -4% hard stop
-            let suggested_shares = ((10_000.0 / row.close.max(0.01)) / 100.0).floor() as i64 * 100;
-            let suggested_shares = suggested_shares.max(100);
+            let (stop_loss, suggested_shares) = stop_and_size(row.close, row.atr_pct);
             picks.push(Pick {
                 signal_id: None,
                 code: row.code,
@@ -463,6 +484,37 @@ fn breadth_page(pn: usize) -> Option<(Vec<f64>, i64)> {
     Some((changes, total))
 }
 
+/// P1-1: breadth straight from the pipeline's full-market snapshot
+/// (`px.json`, ~5.5k codes). No network, no rate limit, and it stays usable on
+/// days when Eastmoney throttles the live clist. Slightly stale intraday, so it
+/// is reported as source "local" rather than "live".
+pub fn fetch_local_breadth() -> Option<(i64, i64)> {
+    let v = fetch_json("px.json").ok()?;
+    let px = v.get("px")?.as_object()?;
+    let mut up = 0i64;
+    let mut down = 0i64;
+    for (_code, quote) in px.iter() {
+        let chg = match quote
+            .as_array()
+            .and_then(|a| a.get(1))
+            .and_then(|x| x.as_f64())
+        {
+            Some(c) if c.is_finite() => c,
+            _ => continue,
+        };
+        if chg > 0.0 {
+            up += 1;
+        } else if chg < 0.0 {
+            down += 1;
+        }
+    }
+    if up + down == 0 {
+        None
+    } else {
+        Some((up, down))
+    }
+}
+
 pub fn fetch_live_breadth() -> Option<(i64, i64)> {
     let (first, total) = breadth_page(1)?;
     if total <= 0 {
@@ -499,6 +551,47 @@ pub fn fetch_live_breadth() -> Option<(i64, i64)> {
     } else {
         None
     }
+}
+
+/// P1-2: position sizing inputs. A fixed ¥10k ticket ignores how volatile the
+/// stock is: the same money risks 2% on a quiet name and 8% on a fast one.
+pub const ACCOUNT_EQUITY: f64 = 100_000.0;
+/// Risk budget for one trade, as a fraction of equity.
+pub const RISK_PER_TRADE: f64 = 0.01;
+/// Hard cap on a single position, as a fraction of equity.
+pub const MAX_POSITION: f64 = 0.20;
+/// Stop distance, in ATRs. Two ATRs sits outside normal noise.
+pub const ATR_STOP_MULT: f64 = 2.0;
+
+/// Returns `(stop_price, suggested_shares)` for one pick.
+///
+/// Stop = close − 2×ATR, clamped into a 1%..8% band so a near-zero ATR cannot
+/// produce a stop above the entry and a wide-ATR name cannot lose more than the
+/// risk budget in one gap. Shares then come from the smaller of the risk
+/// budget and the position cap, rounded down to a whole 100-share lot.
+pub fn stop_and_size(close: f64, atr_pct: f64) -> (f64, i64) {
+    let close = if close.is_finite() && close > 0.0 {
+        close
+    } else {
+        0.01
+    };
+    let atr_pct = if atr_pct.is_finite() && atr_pct > 0.0 {
+        atr_pct
+    } else {
+        2.0
+    };
+    let atr_price = close * atr_pct / 100.0;
+    let mut stop = close - ATR_STOP_MULT * atr_price;
+    // Keep the stop inside a sane band around the entry.
+    let max_stop = close * 0.99; // never tighter than 1%
+    let min_stop = close * 0.92; // never wider than 8%
+    stop = stop.min(max_stop).max(min_stop);
+    let risk_per_share = (close - stop).max(0.01);
+    let by_risk = ACCOUNT_EQUITY * RISK_PER_TRADE / risk_per_share;
+    let by_position = ACCOUNT_EQUITY * MAX_POSITION / close;
+    let shares = by_risk.min(by_position);
+    let lots = (shares / 100.0).floor() as i64 * 100;
+    (stop, lots.max(100))
 }
 
 /// P1-7: 5-day sector continuity from signal-data board-hist.json.
@@ -610,11 +703,33 @@ pub struct BacktestResult {
     pub trades: Vec<ClosedTrade>,
     pub stats: Stats,
     pub max_drawdown_pct: f64,
+    /// P1-5: win rate / profit factor split by the strategy that fired, so it
+    /// is possible to see which of s1..s4 actually earns its keep.
+    pub by_strategy: Vec<(String, Stats)>,
+    /// Trades the fill model refused (limit-up buy, limit-down sell).
+    pub skipped_unfillable: usize,
 }
 
 /// Walk forward over historical daily bars with the same golden-gated engine.
 /// A signal is entered at that day's close and exited at the next day's close;
 /// from/to filter on the exit date.
+/// P1-3: one-way slippage applied to every backtest fill. A close-price fill
+/// assumes you get the last print exactly; in practice you cross the spread.
+pub const SLIPPAGE: f64 = 0.001;
+
+/// Daily price-limit percentage for a code, by board.
+pub fn price_limit_pct(code: &str) -> f64 {
+    let c = code.trim();
+    if c.starts_with("300") || c.starts_with("301") || c.starts_with("688") || c.starts_with("689")
+    {
+        20.0
+    } else if c.starts_with('8') || c.starts_with('4') || c.starts_with("92") {
+        30.0
+    } else {
+        10.0
+    }
+}
+
 pub fn run_backtest(codes: &[String], from: &str, to: &str) -> BacktestResult {
     let cfg = stocknote_review::Config {
         s1: true,
@@ -626,11 +741,15 @@ pub fn run_backtest(codes: &[String], from: &str, to: &str) -> BacktestResult {
         rsi_high: 75.0,
         atr_max: 8.0,
     };
-    let mut trades = Vec::new();
+    let mut trades: Vec<ClosedTrade> = Vec::new();
+    let mut tags: Vec<Vec<String>> = Vec::new();
+    let mut skipped_unfillable = 0usize;
+
     for code in codes {
         let Some(bars) = fetch_stock_bars(code) else {
             continue;
         };
+        let limit = price_limit_pct(code);
         for i in 61..bars.len().saturating_sub(1) {
             let exit = &bars[i + 1];
             if exit.d.as_str() < from || exit.d.as_str() > to {
@@ -648,22 +767,64 @@ pub fn run_backtest(codes: &[String], from: &str, to: &str) -> BacktestResult {
             if row.sig.is_empty() {
                 continue;
             }
+            // P1-3: you cannot buy into a sealed limit-up close, and you cannot
+            // sell into a sealed limit-down close. Counting those as fills is
+            // what makes naive backtests look far better than reality.
+            let entry_chg = pct_change(bars[i - 1].c, bars[i].c);
+            if entry_chg >= limit - 0.2 {
+                skipped_unfillable += 1;
+                continue;
+            }
+            let exit_chg = pct_change(bars[i].c, exit.c);
+            if exit_chg <= -(limit - 0.2) {
+                skipped_unfillable += 1;
+                continue;
+            }
+            tags.push(row.sig.iter().map(|s| s.to_string()).collect());
             trades.push(ClosedTrade {
                 signal_id: -1,
                 code: code.clone(),
                 name: row.name.clone(),
-                buy_price: bars[i].c,
-                sell_price: exit.c,
+                buy_price: bars[i].c * (1.0 + SLIPPAGE),
+                sell_price: exit.c * (1.0 - SLIPPAGE),
                 close_date: exit.d.clone(),
             });
         }
     }
-    trades.sort_by(|a, b| a.close_date.cmp(&b.close_date));
+
+    // Sort trades and their strategy tags together.
+    let mut order: Vec<usize> = (0..trades.len()).collect();
+    order.sort_by(|a, b| trades[*a].close_date.cmp(&trades[*b].close_date));
+    let trades: Vec<ClosedTrade> = order.iter().map(|i| trades[*i].clone()).collect();
+    let tags: Vec<Vec<String>> = order.iter().map(|i| tags[*i].clone()).collect();
+
     let returns: Vec<f64> = trades
         .iter()
         .map(|t| net_return_pct(t.buy_price, t.sell_price))
         .collect();
     let stats = compute_stats("backtest", &returns);
+
+    // P1-5: attribute each trade to every strategy that fired.
+    let mut by_strategy: Vec<(String, Stats)> = Vec::new();
+    for key in ["s1", "s2", "s3", "s4"] {
+        let sub: Vec<f64> = returns
+            .iter()
+            .zip(tags.iter())
+            .filter(|(_, t)| t.iter().any(|x| x == key))
+            .map(|(r, _)| *r)
+            .collect();
+        if sub.is_empty() {
+            continue;
+        }
+        let label = match key {
+            "s1" => "s1 多头排列",
+            "s2" => "s2 回踩MA20",
+            "s3" => "s3 放量突破",
+            _ => "s4 超跌反弹",
+        };
+        by_strategy.push((label.to_string(), compute_stats("backtest", &sub)));
+    }
+
     let mut equity: f64 = 0.0;
     let mut peak: f64 = 0.0;
     let mut max_dd: f64 = 0.0;
@@ -679,6 +840,16 @@ pub fn run_backtest(codes: &[String], from: &str, to: &str) -> BacktestResult {
         trades,
         stats,
         max_drawdown_pct: max_dd,
+        by_strategy,
+        skipped_unfillable,
+    }
+}
+
+fn pct_change(prev: f64, now: f64) -> f64 {
+    if prev.abs() < 1e-9 {
+        0.0
+    } else {
+        (now - prev) / prev * 100.0
     }
 }
 
@@ -785,6 +956,15 @@ pub fn run_analysis_on(extra: Option<AnalysisExtras>, date: &str) -> TailpickOut
     } else {
         None
     };
+    // P1-1: the live clist is the only rate-limited call in the gate. When it
+    // fails, the pipeline's own snapshot is a free and fresher substitute than
+    // the dated stats.json, so try it before falling back.
+    if breadth.is_none() {
+        if let Some((u, d)) = fetch_local_breadth() {
+            breadth = Some((u, d));
+            breadth_source = "local";
+        }
+    }
     if breadth.is_none() {
         breadth_source = "snapshot";
         if let Ok(v) = fetch_json("stats.json") {
@@ -994,6 +1174,7 @@ pub fn run_analysis_on(extra: Option<AnalysisExtras>, date: &str) -> TailpickOut
             }),
         degraded: degraded_flag,
         stale: index_source == "snapshot" || breadth_source == "snapshot",
+        // "local" breadth is same-day pipeline data: not stale, but not live.
         pending_sells: extra.as_ref().map(|e| e.2.clone()).unwrap_or_default(),
     }
 }
@@ -1094,6 +1275,56 @@ mod tests {
         );
         assert!(g.ok);
     }
+    #[test]
+    fn index_thresholds_are_tiered() {
+        // P1-4: 北证50 has a much wider normal range than 上证.
+        assert_eq!(index_threshold("上证指数"), -2.0);
+        assert_eq!(index_threshold("创业板指"), -3.0);
+        assert_eq!(index_threshold("科创50"), -3.0);
+        assert_eq!(index_threshold("北证50"), -3.5);
+        // A 3.6% drop on 北证50 is only just past its own line.
+        let g = market_gate(&[("北证50".into(), -3.6)], 3000, 2000, "live", "live");
+        assert!(!g.ok);
+        // The same 3.6% would have tripped the old flat -2% rule for 上证 too;
+        // what matters is that 创业板 at -2.5% now stays open.
+        let g2 = market_gate(&[("创业板指".into(), -2.5)], 3000, 2000, "live", "live");
+        assert!(g2.ok);
+    }
+
+    #[test]
+    fn stop_and_size_respects_risk_budget() {
+        // Quiet stock: 2% ATR -> 2 ATR = 4% stop, risk ¥1000 => 1000/(100*0.04)=250 shares,
+        // capped by position size 20% * 100000 / 100 = 200 shares.
+        let (stop, shares) = stop_and_size(100.0, 2.0);
+        assert!((stop - 96.0).abs() < 0.01, "stop {stop}");
+        assert_eq!(shares, 200);
+        // Volatile stock: 10% ATR would imply a 20% stop, clamped to 8%.
+        let (stop2, shares2) = stop_and_size(100.0, 10.0);
+        assert!((stop2 - 92.0).abs() < 0.01, "stop {stop2}");
+        assert!(shares2 >= 100);
+        // Degenerate inputs must not panic or produce a stop above entry.
+        // A ~0 price is not tradeable, so the only hard requirement is that the
+        // function stays finite, positive and still emits a legal lot.
+        let (stop3, shares3) = stop_and_size(0.0, 0.0);
+        assert!(stop3 > 0.0 && stop3 < 0.01 + 1e-9, "stop {stop3}");
+        assert!(shares3 >= 100 && shares3 % 100 == 0, "shares {shares3}");
+    }
+
+    #[test]
+    fn price_limit_follows_board() {
+        assert_eq!(price_limit_pct("600000"), 10.0);
+        assert_eq!(price_limit_pct("000001"), 10.0);
+        assert_eq!(price_limit_pct("300026"), 20.0);
+        assert_eq!(price_limit_pct("688008"), 20.0);
+        assert_eq!(price_limit_pct("830799"), 30.0);
+    }
+
+    #[test]
+    fn pct_change_handles_zero_base() {
+        assert_eq!(pct_change(0.0, 10.0), 0.0);
+        assert!((pct_change(10.0, 11.0) - 10.0).abs() < 1e-9);
+    }
+
     #[test]
     fn rank_sectors_sorts_by_score() {
         let raw: Vec<serde_json::Value> = serde_json::from_str(

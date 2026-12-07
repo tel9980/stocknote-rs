@@ -1,0 +1,7 @@
+/*
+  X-Content-Type-Options: nosniff
+  Cache-Control: public, max-age=3600
+
+/review_engine.wasm
+  Content-Type: application/wasm
+  Cache-Control: public, max-age=86400

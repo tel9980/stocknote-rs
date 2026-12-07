@@ -34,6 +34,9 @@ fn usage() {
     eprintln!(
         "  stocknote tailpick-fill <signal_id> <buy|sell> <price> [--shares N] [--date YYYY-MM-DD]"
     );
+    eprintln!(
+        "  stocknote tailpick-export [--db PATH] [--format=csv|ledger] [--out FILE]  export signals for order entry / 台账"
+    );
     eprintln!("  stocknote tailpick-show [--db PATH] [--period month|year|all]  signals, fills & PnL stats");
     eprintln!(
         "  stocknote tailpick-backtest --codes=600000,000001 --from=YYYY-MM-DD --to=YYYY-MM-DD"
@@ -415,6 +418,21 @@ fn run_with_args(args: Vec<String>) -> R {
             println!("BACKTEST codes={} from={} to={} trades={} wins={} losses={} win_rate={:.1}% profit_factor={:.2} avg_return={:+.2}% max_drawdown={:.2}%",
                 res.codes.join(","), res.from, res.to, res.stats.trades, res.stats.wins, res.stats.losses,
                 res.stats.win_rate, res.stats.profit_factor, res.stats.avg_return, res.max_drawdown_pct);
+            println!(
+                "  fills: slippage={:.2}%  skipped_unfillable={} (涨停买不进 / 跌停卖不出)",
+                stocknote_tailpick::SLIPPAGE * 100.0,
+                res.skipped_unfillable
+            );
+            if res.by_strategy.is_empty() {
+                println!("  by_strategy: 无成交");
+            } else {
+                for (name, st) in &res.by_strategy {
+                    println!(
+                        "  by_strategy {:<14} trades={} win_rate={:.1}% profit_factor={:.2} avg_return={:+.2}%",
+                        name, st.trades, st.win_rate, st.profit_factor, st.avg_return
+                    );
+                }
+            }
             for t in res.trades.iter().rev().take(20) {
                 println!(
                     "  {} {} buy={:.2} sell={:.2} net={:+.2}%",
@@ -556,6 +574,123 @@ fn run_with_args(args: Vec<String>) -> R {
                 stats.win_rate, stats.profit_factor, stats.avg_return
             );
         }
+        "tailpick-export" => {
+            // P3-1 / P3-2: get the signals out of SQLite in a shape a human can
+            // act on — a CSV for order entry, or ledger-shaped JSON that can be
+            // reviewed and merged into the public 台账 by hand.
+            let format = rest
+                .iter()
+                .find_map(|a| a.strip_prefix("--format="))
+                .unwrap_or("csv")
+                .to_string();
+            let out = rest
+                .iter()
+                .find_map(|a| a.strip_prefix("--out="))
+                .map(str::to_string);
+            let db = Database::open(&path)?;
+            db.ensure_schema()?;
+            let signals = db.list_tailpick_signals()?;
+            if format == "ledger" {
+                let mut entries: Vec<serde_json::Value> = Vec::new();
+                for s in &signals {
+                    let mut buy: Option<(f64, String)> = None;
+                    let mut sell: Option<(f64, String)> = None;
+                    for (side, price, _shares, d) in db.tailpick_fills_for(s.0)? {
+                        if side == "buy" && buy.is_none() {
+                            buy = Some((price, d));
+                        } else if side == "sell" {
+                            sell = Some((price, d));
+                        }
+                    }
+                    let (result, later) = match (&buy, &sell) {
+                        (Some((b, _)), Some((sl, sd))) => (
+                            "已平仓".to_string(),
+                            format!(
+                                "{sd} 卖出 {sl:.2} · 净收益 {:+.2}%",
+                                stocknote_tailpick::net_return_pct(*b, *sl)
+                            ),
+                        ),
+                        (Some((b, bd)), None) => (
+                            "持仓中".to_string(),
+                            format!("{bd} 买入 {b:.2} · 待次日卖出"),
+                        ),
+                        _ => ("信号未成交".to_string(), "尚未记录买入".to_string()),
+                    };
+                    entries.push(serde_json::json!({
+                        "code": s.2,
+                        "name": s.3,
+                        "found": s.1,
+                        "price_found": s.5,
+                        "trigger": format!("尾盘选股 评分{} · 板块 {} · 命中 {}", s.6, s.4, s.7),
+                        "source": "stocknote tailpick",
+                        "waiting": s.8,
+                        "falsify": s.9,
+                        "due": s.1,
+                        "result": result,
+                        "later": later,
+                    }));
+                }
+                let text = serde_json::to_string_pretty(&entries)?;
+                match out {
+                    Some(f) => {
+                        std::fs::write(&f, text)?;
+                        println!("OK: {} ledger entries -> {f}", entries.len());
+                    }
+                    None => println!("{text}"),
+                }
+            } else {
+                let mut csv = String::from(
+                    "signal_id,date,code,name,sector,signal_price,stop_loss,shares,score,signals,status,buy_price,buy_date,sell_price,sell_date,pnl_pct\n",
+                );
+                for s in &signals {
+                    let mut buy: Option<(f64, String)> = None;
+                    let mut sell: Option<(f64, String)> = None;
+                    for (side, price, _shares, d) in db.tailpick_fills_for(s.0)? {
+                        if side == "buy" && buy.is_none() {
+                            buy = Some((price, d));
+                        } else if side == "sell" {
+                            sell = Some((price, d));
+                        }
+                    }
+                    let pnl = match (&buy, &sell) {
+                        (Some((b, _)), Some((sl, _))) => {
+                            format!("{:.2}", stocknote_tailpick::net_return_pct(*b, *sl))
+                        }
+                        _ => String::new(),
+                    };
+                    csv.push_str(&format!(
+                        "{},{},{},\"{}\",\"{}\",{:.2},{:.2},{},{},{},\"{}\",{},{},{},{},{}\n",
+                        s.0,
+                        s.1,
+                        s.2,
+                        s.3.replace('"', "'"),
+                        s.4.replace('"', "'"),
+                        s.5,
+                        s.12,
+                        s.13,
+                        s.6,
+                        s.7.replace('"', "'"),
+                        s.11,
+                        buy.as_ref()
+                            .map(|b| format!("{:.2}", b.0))
+                            .unwrap_or_default(),
+                        buy.as_ref().map(|b| b.1.clone()).unwrap_or_default(),
+                        sell.as_ref()
+                            .map(|b| format!("{:.2}", b.0))
+                            .unwrap_or_default(),
+                        sell.as_ref().map(|b| b.1.clone()).unwrap_or_default(),
+                        pnl
+                    ));
+                }
+                match out {
+                    Some(f) => {
+                        std::fs::write(&f, csv)?;
+                        println!("OK: {} signals -> {f}", signals.len());
+                    }
+                    None => print!("{csv}"),
+                }
+            }
+        }
         "serve" => {
             let mut port = 8765u16;
             let mut it = rest.iter();
@@ -619,6 +754,47 @@ mod tests {
         assert!((near - 0.05).abs() < 1e-9);
         assert_eq!(limit, 7);
         assert_eq!(rest, vec!["--dry-run".to_string()]);
+    }
+
+    #[test]
+    fn export_writes_header_and_rows() {
+        let path = std::env::temp_dir().join(format!("stocknote-exp-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let db = Database::open(&path).unwrap();
+            db.ensure_schema().unwrap();
+            db.upsert_tailpick_signal(
+                "2026-12-07",
+                "600000",
+                "浦发银行",
+                "银行",
+                10.0,
+                90,
+                "s1",
+                "买入条件",
+                "证伪条件",
+                true,
+                9.6,
+                2000,
+            )
+            .unwrap();
+        }
+        let out = std::env::temp_dir().join(format!("stocknote-exp-{}.csv", std::process::id()));
+        // The command word must come first; --db is parsed out of the tail.
+        let code = run_with_args(vec![
+            "tailpick-export".into(),
+            "--db".into(),
+            path.display().to_string(),
+            format!("--out={}", out.display()),
+            "--format=csv".into(),
+        ]);
+        assert!(code.is_ok(), "export failed: {code:?}");
+        let csv = std::fs::read_to_string(&out).unwrap();
+        let mut lines = csv.lines();
+        assert!(lines.next().unwrap().starts_with("signal_id,date,code"));
+        assert!(lines.next().unwrap().contains("600000"));
+        let _ = std::fs::remove_file(&out);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

@@ -1,0 +1,15 @@
+[package]
+name = "stocknote-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Raw WASM ABI for the review engine (no wasm-bindgen, no deps beyond the shared crate)"
+
+[lib]
+name = "review_engine_wasm"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# P0-1: same implementation the CLI uses — never a copy.
+stocknote-review = { path = "../../crates/review" }

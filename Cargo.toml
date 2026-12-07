@@ -11,6 +11,7 @@ members = [
     "crates/tailpick",
     "crates/web",
     "apps/cli",
+    "apps/wasm",
 ]
 
 [workspace.package]

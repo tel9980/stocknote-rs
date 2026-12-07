@@ -1,0 +1,110 @@
+// Page + engine smoke test — the guard that would have caught the 2026-12-05 bug.
+//
+// It checks three things the browser demo depends on:
+//   1. the page script still parses;
+//   2. the report clock is passed at the TOP LEVEL of the review() payload
+//      (the engine reads `date`/`now` there, never from `cfg`);
+//   3. the engine actually honours that date, and derives it from the bars when
+//      the caller omits it, so a stale constant can never come back.
+//
+// Run with: node demo/page-smoke.js  (WASM path overridable via $WASM)
+
+const fs = require('fs');
+const path = require('path');
+
+const root = path.resolve(__dirname, '..');
+const pagePath = path.join(root, 'demo', 'site', 'index.html');
+const wasmPath = process.env.WASM || path.join(root, 'demo', 'site', 'review_engine.wasm');
+
+let failed = 0;
+function check(name, ok, detail) {
+  if (ok) {
+    console.log(`  ok   ${name}`);
+  } else {
+    failed++;
+    console.log(`  FAIL ${name}${detail ? ' — ' + detail : ''}`);
+  }
+}
+
+// ── 1. page script parses, and wires the clock at the top level ──
+const html = fs.readFileSync(pagePath, 'utf8');
+const scripts = [...html.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/g)]
+  .map((m) => m[1])
+  .filter((s) => s.trim())
+  .join('\n');
+
+let parses = true;
+try {
+  new Function(scripts);
+} catch (e) {
+  parses = false;
+  console.log('  parse error:', e.message);
+}
+check('page script parses', parses);
+
+check(
+  'review() gets a top-level date',
+  /review\(\{[^}]*\bdate\s*:/.test(scripts),
+  'expected review({...,date:...}) — cfg.date is ignored by the engine'
+);
+
+check(
+  'no pinned 2026-12-05 anywhere in the page',
+  !html.includes('2026-12-05'),
+  'a hard-coded report date would silently freeze the report'
+);
+
+check(
+  'renderTable does not inject CSV text as HTML',
+  !/tr\.innerHTML\s*=\s*`[^`]*\$\{r\.(code|name)/.test(scripts),
+  'stock names come from user CSV; build cells with textContent'
+);
+
+// ── 2. engine honours an explicit date and derives it otherwise ──
+(async () => {
+  const bytes = fs.readFileSync(wasmPath);
+  const { instance } = await WebAssembly.instantiate(bytes, {});
+  const { memory, alloc, dealloc, review } = instance.exports;
+
+  const call = (obj) => {
+    const b = new TextEncoder().encode(JSON.stringify(obj));
+    const p = alloc(b.length);
+    new Uint8Array(memory.buffer).set(b, p);
+    const packed = review(p, b.length);
+    const op = Number(packed >> 32n);
+    const ol = Number(packed & 0xffffffffn);
+    if (!op || !ol) throw new Error('engine returned an empty result');
+    const out = new TextDecoder().decode(new Uint8Array(memory.buffer, op, ol));
+    dealloc(p, b.length);
+    dealloc(op, ol);
+    return JSON.parse(out);
+  };
+
+  // 71 bars ending on 2026-12-07 — enough for every moving average.
+  const lines = ['date,code,name,open,high,low,close,volume'];
+  const end = Date.UTC(2026, 11, 7);
+  for (let i = 70; i >= 0; i--) {
+    const d = new Date(end - i * 86400000).toISOString().slice(0, 10);
+    const px = (10 + Math.sin(i / 5)).toFixed(2);
+    lines.push([d, '600000', '测试', 'A', px, px, px, px, '1000'].join(','));
+  }
+  const csv = lines.join('\n');
+  const cfg = { s1: true, s2: true, s3: true, s4: true, volRatio: 1.2, rsiLow: 35, rsiHigh: 70, atrMax: 4.5 };
+
+  const explicit = call({ csv, cfg, date: '2026-12-07', now: '2026-12-07 14:00:00' });
+  check(
+    'explicit top-level date reaches the report',
+    explicit.report.includes('# 每日复盘报告 · 2026-12-07'),
+    explicit.report.split('\n')[0]
+  );
+
+  const derived = call({ csv, cfg });
+  check(
+    'missing date falls back to the newest bar, not a constant',
+    derived.report.includes('# 每日复盘报告 · 2026-12-07'),
+    derived.report.split('\n')[0]
+  );
+
+  console.log(failed ? `\n❌ page smoke FAILED (${failed})` : '\n✅ page smoke PASSED');
+  process.exit(failed ? 1 : 0);
+})();

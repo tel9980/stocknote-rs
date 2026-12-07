@@ -1,4 +1,5 @@
 name: CI
+
 on:
   push:
     branches: [main, master]
@@ -27,3 +28,26 @@ jobs:
         with:
           name: stocknote-cli-linux
           path: target/release/stocknote
+
+  # The browser demo ships a WASM build of the same engine the CLI uses.
+  # It used to live outside this repo, so a stale report date could reach
+  # production with every check green. This job closes that gap.
+  wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: wasm
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Build WASM engine
+        run: cargo build --release -p stocknote-wasm --target wasm32-unknown-unknown
+      - name: Stage artifact next to the page
+        run: cp target/wasm32-unknown-unknown/release/review_engine_wasm.wasm demo/site/review_engine.wasm
+      - name: Page + engine smoke test
+        run: node demo/page-smoke.js

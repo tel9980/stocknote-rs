@@ -293,8 +293,25 @@ impl WebApp {
                 Ok(stream) => {
                     let app = Arc::clone(&app);
                     std::thread::spawn(move || {
+                        // P2-2: one thread per connection means a client that
+                        // opens a socket and never sends must not pin a thread
+                        // forever. Reads give up after 30s, writes after 30s.
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
+                        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(30)));
                         if let Err(e) = handle_stream(stream, &app) {
-                            eprintln!("connection error: {e}");
+                            // Timeouts and client hangups are normal; do not
+                            // spam the console for every dropped connection.
+                            let noisy = !matches!(
+                                e.kind(),
+                                std::io::ErrorKind::WouldBlock
+                                    | std::io::ErrorKind::TimedOut
+                                    | std::io::ErrorKind::UnexpectedEof
+                                    | std::io::ErrorKind::ConnectionReset
+                                    | std::io::ErrorKind::BrokenPipe
+                            );
+                            if noisy {
+                                eprintln!("connection error: {e}");
+                            }
                         }
                     });
                 }
