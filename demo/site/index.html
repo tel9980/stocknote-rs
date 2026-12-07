@@ -380,9 +380,12 @@ function renderPicks(picks){
     push(tpNum(p.stop_loss)); push(tpNum(p.suggested_shares));
     tb.appendChild(tr);
     // Reference comes from the signal file itself (no extra fetch, no CORS).
-    if(buy==null && p.open_price!=null){
-      buyInp.placeholder='今开 '+p.open_price;
-      buyInp.title=`${p.bar_date||''} 开盘 ${p.open_price} / 信号价 ${p.signal_price}`;
+    // The signal price is the right default for a 14:30 buy — today 泸州老窖
+    // opened at 84.42 and was 88.10 at signal time, so the open is a poor guide.
+    if(buy==null && p.signal_price!=null){
+      buyInp.placeholder='信号价 '+p.signal_price;
+      buyInp.title=(p.open_price!=null?`${p.bar_date||''} 今开 ${p.open_price} / `:'')
+        +`信号价 ${p.signal_price}`;
     }
   }
 }
