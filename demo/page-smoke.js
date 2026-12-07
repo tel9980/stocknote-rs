@@ -137,7 +137,8 @@ check(
   // Fundamental landmines: the veto must be visible, otherwise a name that
   // vanished from the list looks like a bug rather than a decision.
   check('page renders the blacklist block', /function renderBlacklist\(/.test(html) && /id="tp-black"/.test(html));
-  check('blacklist names the removed stocks', /已排除 '\+rows\.length\+' 只/.test(html));
+  check('blacklist names the removed stocks', /排除 '\+hard\.length\+' 只/.test(html));
+  check('soft warnings are shown but not dropped', /\[仅提示\]/.test(html) && /r\.hard===true/.test(html));
   check('blacklist block is cleared on reset', /tp-black'\)\.style\.display='none'/.test(html));
 
   console.log(failed ? `\n❌ page smoke FAILED (${failed})` : '\n✅ page smoke PASSED');

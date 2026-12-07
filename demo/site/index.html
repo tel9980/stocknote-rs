@@ -430,13 +430,18 @@ function renderBlacklist(d){
   box.textContent='';
   if(!rows.length){ box.style.display='none'; return; }
   box.style.display='';
+  const hard=rows.filter(r=>r.hard===true);
+  const soft=rows.filter(r=>r.hard!==true);
   const head=document.createElement('strong');
-  head.textContent='基本面排雷：已排除 '+rows.length+' 只（业绩爆雷 / 临近解禁）';
+  head.textContent='基本面排雷：'+(hard.length?'排除 '+hard.length+' 只':'')+
+    (hard.length&&soft.length?'，':'')+(soft.length?'提示 '+soft.length+' 只':'');
   box.appendChild(head);
+  const fmt=r=>tpVal(r.code)+' '+tpVal(r.name)+'：'+(r.reasons||[]).join('；');
   const ul=document.createElement('div');
   ul.style.cssText='margin-top:4px;color:#7a5c00';
-  ul.textContent=rows.slice(0,8).map(r=>tpVal(r.code)+' '+tpVal(r.name)+'：'+(r.reasons||[]).join('；')).join('　|　')
-    +(rows.length>8?'　…':'' );
+  ul.textContent=(hard.length?'[已排除] '+hard.slice(0,6).map(fmt).join('　|　')+(hard.length>6?'　…':''):'')
+    +(hard.length&&soft.length?'　':'' )
+    +(soft.length?'[仅提示] '+soft.slice(0,4).map(fmt).join('　|　')+(soft.length>4?'　…':''):'');
   box.appendChild(ul);
 }
 function renderTailpick(d){

@@ -1465,7 +1465,9 @@ pub fn run_analysis_on(extra: Option<AnalysisExtras>, date: &str) -> TailpickOut
         if let Some(members) = constituents.get(&sec.code) {
             for (code, _) in members {
                 if let Some(e) = bl.get(code) {
-                    if e.hard && !blacklisted.iter().any(|x| &x.code == code) {
+                    // Soft entries (预减/增亏) are reported but not dropped, so
+                    // the page can show "we saw this and let it through".
+                    if !blacklisted.iter().any(|x| &x.code == code) {
                         blacklisted.push(e.clone());
                     }
                 }
