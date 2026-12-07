@@ -730,6 +730,22 @@ impl Database {
             .map_err(Into::into)
     }
 
+    /// tailpick: notional still at risk — buys without a matching sell.
+    ///
+    /// The per-day exposure cap only sees today's picks, so three names bought
+    /// yesterday plus three today would quietly reach ~97% of the account. This
+    /// is the number the cap has to subtract from.
+    pub fn tailpick_open_notional(&self) -> Result<f64> {
+        let total: Option<f64> = self.conn.query_row(
+            "SELECT SUM(f.price * f.shares) FROM tailpick_fills f
+             JOIN tailpick_signals s ON s.id = f.signal_id
+             WHERE f.side='buy' AND s.status <> 'closed'",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(total.unwrap_or(0.0))
+    }
+
     /// tailpick: load every signal with its fills, newest first.
     /// Signals that have no next-day result yet: (id, signal_date, code, price).
     pub fn tailpick_unsettled(&self) -> Result<Vec<(i64, String, String, f64)>> {
@@ -1038,6 +1054,69 @@ CREATE INDEX IF NOT EXISTS idx_note_assets_note_id ON note_assets(note_id);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_notional_counts_unclosed_buys_only() {
+        let db = Database::open_in_memory().expect("db");
+        db.ensure_schema().expect("schema");
+        let a = db
+            .upsert_tailpick_signal(
+                "2026-12-04",
+                "600000",
+                "浦发银行",
+                "银行",
+                10.0,
+                80,
+                "",
+                "",
+                "",
+                true,
+                9.0,
+                1000,
+            )
+            .expect("sig a");
+        let b = db
+            .upsert_tailpick_signal(
+                "2026-12-04",
+                "600001",
+                "邯郸钢铁",
+                "钢铁",
+                20.0,
+                70,
+                "",
+                "",
+                "",
+                true,
+                18.0,
+                500,
+            )
+            .expect("sig b");
+        db.upsert_tailpick_signal(
+            "2026-12-04",
+            "600002",
+            "齐鲁石化",
+            "化工",
+            5.0,
+            60,
+            "",
+            "",
+            "",
+            true,
+            4.5,
+            2000,
+        )
+        .expect("sig c");
+        // a: bought 1000 @ 10 = 10_000, still open
+        db.add_tailpick_fill(a, "buy", 10.0, 1000.0, "2026-12-04")
+            .expect("buy a");
+        // b: bought then sold -> closed, must not count
+        db.add_tailpick_fill(b, "buy", 20.0, 500.0, "2026-12-04")
+            .expect("buy b");
+        db.add_tailpick_fill(b, "sell", 21.0, 500.0, "2026-12-05")
+            .expect("sell b");
+        // c: never bought -> nothing at risk
+        assert!((db.tailpick_open_notional().expect("notional") - 10_000.0).abs() < 1e-9);
+    }
 
     fn sample_stock(code: &str) -> StockItem {
         let now = now_str();

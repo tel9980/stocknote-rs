@@ -415,8 +415,11 @@ fn run_with_args(args: Vec<String>) -> R {
                     }
                 }
             }
-            let result =
-                stocknote_tailpick::run_analysis_on(Some((ids, trades, pending)), &run_date);
+            let open_notional = db.tailpick_open_notional().unwrap_or(0.0);
+            let result = stocknote_tailpick::run_analysis_on(
+                Some((ids, trades, pending, open_notional)),
+                &run_date,
+            );
             if !force {
                 let existing = db.list_tailpick_signals()?;
                 if existing.iter().any(|r| r.1 == result.date) {

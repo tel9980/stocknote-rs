@@ -1,6 +1,6 @@
 use crate::{
-    bars_are_usable, compute_stats, fetch_names_map, fetch_stock_bars, is_tradable, net_return_pct,
-    ClosedTrade, Stats,
+    bars_are_usable_vs, compute_stats, fetch_index_bars, fetch_names_map, fetch_stock_bars,
+    is_tradable, last_bar_on_or_before, net_return_pct, ClosedTrade, Stats, MARKET_PROBE_SYMBOL,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -106,6 +106,12 @@ pub fn run_backtest(codes: &[String], from: &str, to: &str) -> BacktestResult {
     let mut skipped_unfillable = 0usize;
 
     let bt_names = fetch_names_map();
+    // Same market clock as the live path, but resolved at the backtest's end
+    // date instead of today, so a 2024 replay is not judged by 2026 sessions.
+    let market_bars = fetch_index_bars(MARKET_PROBE_SYMBOL);
+    let market_last = market_bars
+        .as_ref()
+        .and_then(|b| last_bar_on_or_before(b, to));
     for code in codes {
         let nm = bt_names.get(code).map(String::as_str).unwrap_or("");
         if !is_tradable(code, nm) {
@@ -114,7 +120,7 @@ pub fn run_backtest(codes: &[String], from: &str, to: &str) -> BacktestResult {
         let Some(bars) = fetch_stock_bars(code) else {
             continue;
         };
-        if !bars_are_usable(&bars, to) {
+        if !bars_are_usable_vs(&bars, market_last.as_deref(), to) {
             continue;
         }
         let limit = price_limit_pct(code);

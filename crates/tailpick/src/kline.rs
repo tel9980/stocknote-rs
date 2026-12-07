@@ -42,6 +42,37 @@ pub fn bars_are_stale(bars: &[stocknote_review::Bar], today: &str, max_gap: i64)
     (t - l).num_days() > max_gap
 }
 
+/// Market-referenced staleness. The calendar rule above cannot tell a suspended
+/// stock from a market holiday: after 春节 the gap between the last trading day
+/// and the first day back is 10-12 calendar days, so *every* code would look
+/// suspended and the run would quietly produce zero picks. Comparing against the
+/// index's own last bar asks the right question — "did the market trade since
+/// this stock last printed a bar?" — and is immune to any holiday layout.
+///
+/// `market_last` is the index's most recent bar on or before the analysis date.
+/// When it is unavailable we fall back to the calendar rule.
+pub fn bars_are_stale_vs(
+    bars: &[stocknote_review::Bar],
+    market_last: Option<&str>,
+    today: &str,
+    max_gap: i64,
+) -> bool {
+    let Some(last) = bars.last() else { return true };
+    if let Some(m) = market_last.map(str::trim).filter(|m| !m.is_empty()) {
+        return last.d.as_str() < m;
+    }
+    bars_are_stale(bars, today, max_gap)
+}
+
+/// The last bar on or before `end` — used to line a historical backtest date up
+/// with the session the market itself had reached by then.
+pub fn last_bar_on_or_before(bars: &[stocknote_review::Bar], end: &str) -> Option<String> {
+    bars.iter()
+        .rev()
+        .find(|b| b.d.as_str() <= end)
+        .map(|b| b.d.clone())
+}
+
 /// A >30% close-to-close move is not a limit move on any A-share board; it is an
 /// ex-rights gap or a data error. Either way the bar series cannot be compared
 /// across the gap, so the code is skipped rather than silently mis-scored.
@@ -55,6 +86,16 @@ pub fn has_price_jump(bars: &[stocknote_review::Bar], threshold: f64) -> bool {
 /// Bars good enough to score: long enough, not stale, no unexplained gap.
 pub fn bars_are_usable(bars: &[stocknote_review::Bar], today: &str) -> bool {
     !bars_are_stale(bars, today, STALE_BAR_DAYS) && !has_price_jump(bars, MAX_DAILY_MOVE)
+}
+
+/// Same, but judged against the market's own last session.
+pub fn bars_are_usable_vs(
+    bars: &[stocknote_review::Bar],
+    market_last: Option<&str>,
+    today: &str,
+) -> bool {
+    !bars_are_stale_vs(bars, market_last, today, STALE_BAR_DAYS)
+        && !has_price_jump(bars, MAX_DAILY_MOVE)
 }
 
 /// Calendar-day gap after which a code is treated as suspended.
@@ -223,4 +264,41 @@ pub fn fetch_stock_bars_until(code: &str, end: &str) -> Option<Vec<stocknote_rev
     } else {
         None
     }
+}
+
+/// The index used as the market's own clock. 上证综指 prints a bar on every
+/// session the exchange is open, which is exactly the reference a per-stock
+/// staleness check needs.
+pub const MARKET_PROBE_SYMBOL: &str = "sh000001";
+
+pub fn fetch_index_bars(symbol: &str) -> Option<Vec<stocknote_review::Bar>> {
+    let urls = [
+        format!("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={symbol},day,,,250,qfq"),
+        format!("https://web.ifzq.gtimg.cn/appstock/app/kline/kline?param={symbol},day,,,250"),
+    ];
+    urls.iter().find_map(|kurl| {
+        http_get(kurl)
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|v| {
+                v.get("data")
+                    .and_then(|d| d.get(symbol))
+                    .and_then(|s| s.get("qfqday").or_else(|| s.get("day")))
+                    .and_then(|a| a.as_array())
+                    .map(|a| parse_kline_bars(a, true))
+            })
+            .filter(|b| !b.is_empty())
+    })
+}
+
+static MARKET_LAST: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// The market's most recent session, fetched at most once per process. `None`
+/// means the probe failed; callers then fall back to the calendar rule.
+pub fn market_last_session() -> Option<String> {
+    MARKET_LAST
+        .get_or_init(|| {
+            fetch_index_bars(MARKET_PROBE_SYMBOL).and_then(|bars| bars.last().map(|b| b.d.clone()))
+        })
+        .clone()
 }

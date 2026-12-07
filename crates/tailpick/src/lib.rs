@@ -395,8 +395,9 @@ pub struct Pick {
 }
 
 /// One closed round-trip read from the DB — used for fee-adjusted stats.
-/// DB-injected extras: (today's signal ids by code, closed trades, pending sells).
-pub type AnalysisExtras = (Vec<(i64, String)>, Vec<ClosedTrade>, Vec<PendingSell>);
+/// DB-injected extras: (today's signal ids by code, closed trades, pending
+/// sells, notional still held from earlier days).
+pub type AnalysisExtras = (Vec<(i64, String)>, Vec<ClosedTrade>, Vec<PendingSell>, f64);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClosedTrade {
@@ -507,6 +508,7 @@ pub fn pick_stocks(
     limitup_codes: &std::collections::HashSet<String>,
     sectors: &[Sector],
     max: usize,
+    open_notional: f64,
 ) -> Vec<Pick> {
     let cfg = stocknote_review::Config {
         s1: true,
@@ -601,7 +603,12 @@ pub fn pick_stocks(
     let mut seen_industry = std::collections::HashSet::new();
     picks.retain(|p| seen.insert(p.code.clone()) && seen_industry.insert(industry_key(&p.sector)));
     picks.truncate(max);
-    cap_total_exposure(&mut picks, ACCOUNT_EQUITY, MAX_TOTAL_EXPOSURE);
+    cap_exposure_with_open(
+        &mut picks,
+        ACCOUNT_EQUITY,
+        MAX_TOTAL_EXPOSURE,
+        open_notional,
+    );
     picks
 }
 
@@ -789,7 +796,18 @@ pub fn industry_key(name: &str) -> String {
 /// equity. Picks are assumed to be sorted best-first; the tail is reduced to
 /// whole 100-share lots and dropped when nothing tradeable is left.
 pub fn cap_total_exposure(picks: &mut Vec<Pick>, equity: f64, max_ratio: f64) {
-    let mut budget = equity * max_ratio;
+    cap_exposure_with_open(picks, equity, max_ratio, 0.0);
+}
+
+/// The cap that matters in practice: whatever is already held counts first, so
+/// yesterday's three names cannot be topped up by today's three.
+pub fn cap_exposure_with_open(
+    picks: &mut Vec<Pick>,
+    equity: f64,
+    max_ratio: f64,
+    open_notional: f64,
+) {
+    let mut budget = equity * max_ratio - open_notional.max(0.0);
     let mut kept: Vec<Pick> = Vec::with_capacity(picks.len());
     for mut p in picks.drain(..) {
         if p.signal_price <= 0.0 || budget <= 0.0 {
@@ -1244,11 +1262,19 @@ pub fn run_analysis_on(extra: Option<AnalysisExtras>, date: &str) -> TailpickOut
     // disjoint slot of a pre-sized Vec<Option<Bar>>.
     let slot_mutex = std::sync::Mutex::new(vec![None; all_codes.len()]);
     let next = std::sync::atomic::AtomicUsize::new(0);
+    // The index's own last bar is the market clock: a stock is suspended only if
+    // the market traded after it stopped printing bars.
+    let market_last = if run_today {
+        market_last_session()
+    } else {
+        None
+    };
     std::thread::scope(|scope| {
         for _ in 0..all_codes.len().min(4) {
             let codes = &all_codes;
             let slot_mutex = &slot_mutex;
             let next = &next;
+            let market_last = &market_last;
             scope.spawn(move || loop {
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if i >= codes.len() {
@@ -1261,7 +1287,7 @@ pub fn run_analysis_on(extra: Option<AnalysisExtras>, date: &str) -> TailpickOut
                 };
                 // Suspended names and ex-rights gaps must not reach the scorer:
                 // a stale window still yields a confident-looking signal.
-                let bars = bars.filter(|b| bars_are_usable(b, date));
+                let bars = bars.filter(|b| bars_are_usable_vs(b, market_last.as_deref(), date));
                 if let Ok(mut guard) = slot_mutex.lock() {
                     guard[i] = bars;
                 }
@@ -1291,9 +1317,17 @@ pub fn run_analysis_on(extra: Option<AnalysisExtras>, date: &str) -> TailpickOut
     let _ = sector_of_code; // retained for future sector tagging of limit-ups
     let _ = code_owner;
     let degraded_flag = degraded && !sectors.is_empty();
-    let mut picks = pick_stocks(&constituents, &klines, &limitup_codes, &sectors, 3);
+    let open_notional = extra.as_ref().map(|e| e.3).unwrap_or(0.0);
+    let mut picks = pick_stocks(
+        &constituents,
+        &klines,
+        &limitup_codes,
+        &sectors,
+        3,
+        open_notional,
+    );
     // P0-2: attach persisted signal ids so users can call tailpick-fill <id>.
-    if let Some((ids, _, _)) = &extra {
+    if let Some((ids, _, _, _)) = &extra {
         for p in &mut picks {
             p.signal_id = ids.iter().find(|(_, c)| c == &p.code).map(|(id, _)| *id);
         }
@@ -1803,6 +1837,63 @@ mod tests {
         let limit = vec![bar("2026-12-03", 10.0), bar("2026-12-04", 12.0)];
         assert!(!has_price_jump(&limit, MAX_DAILY_MOVE));
         assert!(bars_are_usable(&limit, "2026-12-04"));
+    }
+
+    #[test]
+    fn staleness_is_judged_against_the_market_not_the_calendar() {
+        let bar = |d: &str| stocknote_review::Bar {
+            d: d.to_string(),
+            o: 10.0,
+            h: 10.0,
+            l: 10.0,
+            c: 10.0,
+            v: 1.0,
+        };
+        // 春节: last session 2027-02-04, first session back 2027-02-15.
+        // A stock that traded on the first day back is current even though the
+        // gap to its previous bar was eleven calendar days.
+        let normal = vec![bar("2027-02-04"), bar("2027-02-15")];
+        assert!(bars_are_usable_vs(
+            &normal,
+            Some("2027-02-15"),
+            "2027-02-15"
+        ));
+        // A genuinely halted name is behind the market and must still be caught.
+        let halted = vec![bar("2027-02-04")];
+        assert!(!bars_are_usable_vs(
+            &halted,
+            Some("2027-02-15"),
+            "2027-02-15"
+        ));
+        // Feed lag: neither the stock nor the index has today's bar yet. The
+        // relative rule keeps working; the calendar rule would reject everything
+        // once the lag crosses the 10-day threshold.
+        let lagged = vec![bar("2027-01-30")];
+        assert!(bars_are_stale(&lagged, "2027-02-15", STALE_BAR_DAYS));
+        assert!(bars_are_usable_vs(
+            &lagged,
+            Some("2027-01-30"),
+            "2027-02-15"
+        ));
+        // No index available -> the calendar rule is still the fallback.
+        assert!(!bars_are_usable_vs(&halted, None, "2027-02-15"));
+        assert!(bars_are_usable_vs(&halted, None, "2027-02-08"));
+    }
+
+    #[test]
+    fn exposure_cap_counts_what_is_already_held() {
+        let mut picks = vec![
+            mk_pick("600000", "银行", 10.0, 5000, 90), // 50_000 requested
+            mk_pick("600001", "保险", 10.0, 5000, 80),
+        ];
+        // 50% of 100k = 50k budget; 30k already held leaves 20k for today.
+        cap_exposure_with_open(&mut picks, 100_000.0, 0.50, 30_000.0);
+        assert_eq!(picks.len(), 1);
+        assert_eq!(picks[0].suggested_shares, 2000);
+        // Fully invested: nothing new is allowed, not even one lot.
+        let mut picks = vec![mk_pick("600000", "银行", 10.0, 5000, 90)];
+        cap_exposure_with_open(&mut picks, 100_000.0, 0.50, 60_000.0);
+        assert!(picks.is_empty());
     }
 
     #[test]
