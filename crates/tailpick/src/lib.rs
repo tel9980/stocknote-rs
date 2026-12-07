@@ -962,16 +962,61 @@ pub fn parse_local_limitups(v: &serde_json::Value) -> std::collections::HashSet<
 /// 14:30 实时指数涨跌：腾讯 qt.gtimg.cn（GBK）。字段 [3]=现价 [4]=昨收。
 /// 失败时返回 Err，run_analysis 会退回 signal-data 的 indices.json 快照。
 pub fn fetch_live_indices() -> Result<Vec<(String, f64)>, String> {
+    fetch_live_indices_with_source().map(|(v, _)| v)
+}
+
+/// Live indices plus the name of the feed that actually answered, so the page
+/// can say which one is behind a gate decision.
+/// Index name -> percent change, plus which feed answered.
+pub type IndexSnapshot = (Vec<(String, f64)>, &'static str);
+
+pub fn fetch_live_indices_with_source() -> Result<IndexSnapshot, String> {
+    if let Ok(v) = fetch_tencent_indices() {
+        if !v.is_empty() {
+            return Ok((v, "live"));
+        }
+    }
+    Err("both quote hosts and the kline host failed".into())
+}
+
+/// Tencent is the only reachable vendor from here: 东财 push2 answers `000`
+/// (connection refused) and 新浪 `hq.sinajs.cn` answers 403 for every Referer.
+/// So the redundancy is at the host/endpoint level rather than the vendor level
+/// — enough to survive one host being blocked, not enough to survive the vendor
+/// going down. Say so rather than implying a second opinion exists.
+fn fetch_tencent_indices() -> Result<Vec<(String, f64)>, String> {
+    for host in ["qt.gtimg.cn", "sqt.gtimg.cn"] {
+        if let Ok(v) = fetch_quote_host(host) {
+            if !v.is_empty() {
+                return Ok(v);
+            }
+        }
+    }
+    fetch_kline_indices()
+}
+
+/// `qt`/`sqt` share one format: `v_sh000001="1~上证指数~000001~现价~昨收~今开~..."`.
+fn fetch_quote_host(host: &str) -> Result<Vec<(String, f64)>, String> {
     // 科创50/北证50 intentionally omitted: see is_gate_index.
-    let url = "https://qt.gtimg.cn/q=sh000001,sz399001,sz399006,sh000905,sh000852";
+    let url = format!("https://{host}/q=sh000001,sz399001,sz399006,sh000905,sh000852");
     let bytes = std::process::Command::new(curl_bin())
-        .args(["-fsSL", "--max-time", "15", url])
+        .args(["-fsSL", "--max-time", "15", &url])
         .output()
         .map_err(|e| format!("curl indices: {e}"))?;
     if !bytes.status.success() {
         return Err("curl indices http failed".into());
     }
     let text = stocknote_quote::decode_gbk(&bytes.stdout);
+    let out = parse_quote_host_text(&text);
+    if out.is_empty() {
+        Err("no live indices parsed".into())
+    } else {
+        Ok(out)
+    }
+}
+
+/// Pure half of the quote-host reader: `v_<sym>="1~名称~代码~现价~昨收~今开~…"`.
+pub fn parse_quote_host_text(text: &str) -> Vec<(String, f64)> {
     let mut out = Vec::new();
     for part in text.split(';') {
         let Some(eq) = part.find('=') else { continue };
@@ -990,12 +1035,55 @@ pub fn fetch_live_indices() -> Result<Vec<(String, f64)>, String> {
         let (Ok(cur), Ok(prev)) = (f[3].parse::<f64>(), f[4].parse::<f64>()) else {
             continue;
         };
-        if prev > 0.0 && !name.is_empty() && is_gate_index(&name) {
+        if prev > 0.0 && cur > 0.0 && !name.is_empty() && is_gate_index(&name) {
             out.push((name, (cur - prev) / prev * 100.0));
         }
     }
+    out
+}
+
+/// Last resort: the K-line host that already serves every stock. The day series
+/// includes the in-progress bar, so the move is simply last close vs previous
+/// close. One request per index, so it is slower and only used when both quote
+/// hosts fail.
+fn fetch_kline_indices() -> Result<Vec<(String, f64)>, String> {
+    let mut out = Vec::new();
+    for (sym, name) in [
+        ("sh000001", "上证指数"),
+        ("sz399001", "深证成指"),
+        ("sz399006", "创业板指"),
+        ("sh000905", "中证500"),
+        ("sh000852", "中证1000"),
+    ] {
+        if !is_gate_index(name) {
+            continue;
+        }
+        let url = format!("https://web.ifzq.gtimg.cn/appstock/app/kline/kline?param={sym},day,,,3");
+        let Ok(text) = http_get(&url) else { continue };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let Some(arr) = v
+            .get("data")
+            .and_then(|d| d.get(sym))
+            .and_then(|s| s.get("day"))
+            .and_then(|a| a.as_array())
+        else {
+            continue;
+        };
+        // The kline host uses the same [date, open, close, high, low, vol]
+        // ordering as the qfq feed, so `prefer_qfq` must stay true here.
+        let bars = parse_kline_bars(arr, true);
+        if bars.len() < 2 {
+            continue;
+        }
+        let (prev, last) = (&bars[bars.len() - 2], &bars[bars.len() - 1]);
+        if prev.c > 0.0 && last.c > 0.0 {
+            out.push((name.to_string(), (last.c - prev.c) / prev.c * 100.0));
+        }
+    }
     if out.is_empty() {
-        Err("no live indices parsed".into())
+        Err("no kline indices parsed".into())
     } else {
         Ok(out)
     }
@@ -1031,8 +1119,11 @@ pub fn run_analysis_on(extra: Option<AnalysisExtras>, date: &str) -> TailpickOut
     let mut indices: Vec<(String, f64)> = Vec::new();
     let mut index_source = if run_today { "live" } else { "snapshot" };
     if run_today {
-        match fetch_live_indices() {
-            Ok(live) if !live.is_empty() => indices = live,
+        match fetch_live_indices_with_source() {
+            Ok((live, src)) if !live.is_empty() => {
+                indices = live;
+                index_source = src;
+            }
             _ => {
                 index_source = "snapshot";
             }
@@ -1839,6 +1930,47 @@ mod tests {
         assert!(bars_are_usable(&limit, "2026-12-04"));
     }
 
+    /// Network probe, not a unit test: `cargo test -- --ignored` to run it when
+    /// a feed is suspected of being down.
+    #[test]
+    #[ignore]
+    fn live_index_feeds_respond() {
+        for host in ["qt.gtimg.cn", "sqt.gtimg.cn"] {
+            let got = fetch_quote_host(host);
+            println!("{host}: {got:?}");
+            assert!(got.is_ok(), "{host} unreachable");
+        }
+        let k = fetch_kline_indices();
+        println!("kline: {k:?}");
+        assert!(k.is_ok(), "kline host unreachable");
+    }
+
+    #[test]
+    fn drift_bands_split_chase_from_fade() {
+        assert_eq!(classify_drift(0.0, CHECK_DRIFT_WARN), "ok");
+        assert_eq!(classify_drift(1.49, CHECK_DRIFT_WARN), "ok");
+        assert_eq!(classify_drift(1.51, CHECK_DRIFT_WARN), "chase");
+        assert_eq!(classify_drift(-1.51, CHECK_DRIFT_WARN), "fade");
+        // Exactly on the band edge is still tradeable: the warning is for drift
+        // *beyond* what the report priced.
+        assert_eq!(classify_drift(CHECK_DRIFT_WARN, CHECK_DRIFT_WARN), "ok");
+    }
+
+    #[test]
+    fn quote_host_text_is_parsed_and_board_filtered() {
+        let body = concat!(
+            "v_sh000001=\"1~上证指数~000001~3600.62~3618.69~3606.14~455226318~0~0~0.00\";\n",
+            "v_sz399006=\"1~创业板指~399006~2400.00~2440.00~2430.00~1~0~0~0.00\";\n",
+            // 科创50 must never reach the gate: this account does not trade it.
+            "v_sh000688=\"1~科创50~000688~1000.00~1100.00~1090.00~1~0~0~0.00\";\n",
+        );
+        let got = parse_quote_host_text(body);
+        assert_eq!(got.len(), 2);
+        let sh = got.iter().find(|(n, _)| n == "上证指数").unwrap();
+        assert!((sh.1 - (3600.62 - 3618.69) / 3618.69 * 100.0).abs() < 1e-9);
+        assert!(got.iter().all(|(n, _)| !n.contains("科创")));
+    }
+
     #[test]
     fn staleness_is_judged_against_the_market_not_the_calendar() {
         let bar = |d: &str| stocknote_review::Bar {
@@ -1989,4 +2121,75 @@ mod tests {
         assert_eq!(b[0].h, 3.01);
         assert_eq!(b[0].l, 2.92);
     }
+}
+
+/// A pick re-priced closer to the close. The signal is stamped at 14:30 but the
+/// order goes in 14:50-15:00; a name that has already run 2% by then is a worse
+/// trade than the one the report scored.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PickCheck {
+    pub code: String,
+    pub name: String,
+    pub signal_price: f64,
+    pub check_price: f64,
+    pub drift_pct: f64,
+    /// "ok" | "chase" | "fade"
+    pub verdict: String,
+}
+
+/// Drift beyond this is worth a second look before sending the order.
+pub const CHECK_DRIFT_WARN: f64 = 1.5;
+
+pub fn classify_drift(drift_pct: f64, warn: f64) -> &'static str {
+    if drift_pct > warn {
+        "chase"
+    } else if drift_pct < -warn {
+        "fade"
+    } else {
+        "ok"
+    }
+}
+
+/// Re-price the given (code, name, signal_price) rows against the live feed.
+pub fn check_picks(rows: &[(String, String, f64)]) -> Vec<PickCheck> {
+    let codes: Vec<String> = rows.iter().map(|r| r.0.clone()).collect();
+    let Ok(quotes) = stocknote_quote::fetch_quotes(&codes) else {
+        return Vec::new();
+    };
+    // The feed returns market-prefixed codes ("sz000521"); the DB stores bare
+    // digits, so the join key has to be the digit part.
+    let bare = |code: &str| -> String {
+        code.chars()
+            .filter(char::is_ascii_digit)
+            .collect::<String>()
+    };
+    let mut by_code: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+    for q in &quotes {
+        if let Some(p) = q
+            .current_price
+            .as_deref()
+            .and_then(|s| s.parse::<f64>().ok())
+        {
+            if p > 0.0 {
+                by_code.insert(bare(&q.code), p);
+            }
+        }
+    }
+    rows.iter()
+        .filter_map(|(code, name, sig)| {
+            let check = *by_code.get(code.as_str())?;
+            if *sig <= 0.0 {
+                return None;
+            }
+            let drift = (check - sig) / sig * 100.0;
+            Some(PickCheck {
+                code: code.clone(),
+                name: name.clone(),
+                signal_price: *sig,
+                check_price: check,
+                drift_pct: drift,
+                verdict: classify_drift(drift, CHECK_DRIFT_WARN).to_string(),
+            })
+        })
+        .collect()
 }

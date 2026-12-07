@@ -79,6 +79,34 @@ if ! flock -n 9; then
   exit 0
 fi
 
+# 14:55 复核价模式：把当天信号按最新价再报一次，用来决定"还追不追"。
+# 只写 out/tailpick-check.json，不碰 tailpick.json，也不改库里的信号。
+if [ "${1:-}" = "--check" ]; then
+  cd "$ROOT"
+  if ! cargo run -q -p stocknote-cli -- tailpick-check --db "$DB" --out /tmp/tailpick-check.json; then
+    echo "SKIP: 复核价生成失败，保留上一版"
+    exit 0
+  fi
+  if [ ! -s /tmp/tailpick-check.json ]; then
+    echo "SKIP: 今日无信号，无需复核"
+    exit 0
+  fi
+  ensure_clone || { echo "ERROR: clone failed" >&2; exit 1; }
+  cp /tmp/tailpick-check.json "$DATA/out/tailpick-check.json"
+  cd "$DATA"
+  git config user.name  "tailpick-bot"
+  git config user.email "tailpick-bot@users.noreply.github.com"
+  git add out/tailpick-check.json
+  if ! git diff --cached --quiet; then
+    git commit -q -m "chore: 尾盘选股复核价 $(date +%F\ %H:%M)"
+    git push -q origin main || { echo "ERROR: check push failed" >&2; exit 1; }
+    echo "OK: tailpick-check.json pushed to signal-data"
+  else
+    echo "OK: 复核价无变化，跳过推送"
+  fi
+  exit 0
+fi
+
 # 0) 交易日/节假日闸门：用腾讯实时指数行情自带的时间戳(f30, YYYYMMDDHHMMSS)
 # 判断今天是否开市；休市时静默退出，不覆盖已有信号。
 TODAY="$(date +%F)"

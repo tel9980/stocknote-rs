@@ -173,12 +173,21 @@ pub fn fetch_quotes(codes: &[String]) -> Result<Vec<Quote>, String> {
     }
     // Cache key is the exact code-list order; same request within the TTL
     // window is answered without a network round-trip.
+    //
+    // Every lock lives in its own statement. `if let Some(e) = cache().get(&k)`
+    // would hold the guard for the whole if/else expression, so the write side
+    // below would re-enter the same mutex and deadlock the process on the very
+    // first request for a key.
     let key = codes.join(",");
     const TTL: Duration = Duration::from_secs(15);
-    if let Some(entry) = cache().get(&key) {
-        if entry.at.elapsed() < TTL {
-            return Ok(entry.quotes.clone());
-        }
+    let hit = {
+        let c = cache();
+        c.get(&key)
+            .filter(|e| e.at.elapsed() < TTL)
+            .map(|e| e.quotes.clone())
+    };
+    if let Some(q) = hit {
+        return Ok(q);
     }
     let url = build_stock_url(codes);
     let bin = crate::curl_bin();
@@ -199,13 +208,11 @@ pub fn fetch_quotes(codes: &[String]) -> Result<Vec<Quote>, String> {
         ));
     }
     let quotes = parse_quotes_gbk(&output.stdout);
-    // Refresh the entry, replacing stale data; ignore a poisoned lock.
-    if let Some(entry) = cache().get_mut(&key) {
-        entry.at = Instant::now();
-        entry.quotes = quotes.clone();
-    } else {
+    {
+        // One lock, one statement: replace whatever was there and keep only the
+        // latest request so memory stays bounded.
         let mut c = cache();
-        c.clear(); // keep only the latest request, bounded memory
+        c.clear();
         c.insert(
             key,
             CacheEntry {

@@ -73,9 +73,13 @@ stocknote tailpick-export --db /tmp/tailpick.db --format=csv --out /tmp/picks.cs
 stocknote tailpick-export --db /tmp/tailpick.db --format=ledger --out /tmp/entries.json
 # 把网页里填的成交价并进库（重复导入不会重复记账）
 stocknote tailpick-import-fills --file 成交记录_2026-12-07.csv --db /tmp/tailpick.db
+# 14:55 复核价：14:30 的信号到真下单时可能已经跑了，先看漂移再决定追不追
+stocknote tailpick-check --db /tmp/tailpick.db --out /tmp/tailpick-check.json
 ```
 
 - 盈亏口径：**净收益 = (卖出/买入 - 1 - 双边万2.5佣金 - 卖出千1印花税) × 100%**；月末/年终按**卖出平仓日**归期。页面上统计直接来自本地 DB 的真实成交，不再写死为 0。`tailpick-show` 对未平仓信号用腾讯实时现价算浮盈，触及 -4% 止损价打 `STOP` 标记。
+- 复核价（14:55）：信号 14:30 生成、14:50-15:00 才下单，中间半小时的价差决定了「追不追」。`tailpick-check` 用最新价重报一次，`drift = (复核价 - 信号价)/信号价`，超过 **±1.5%** 标为 `chase`（已涨，追高风险大）或 `fade`（已跌，走弱可放弃），结果写 `out/tailpick-check.json`，页面在「复核价」列显示并标红。定时任务 `scripts/tailpick-publish.sh --check` 每交易日 14:55 跑；它只写这一个文件，不改信号、不改库。
+- 行情源冗余：`qt.gtimg.cn` → `sqt.gtimg.cn` → `web.ifzq.gtimg.cn` 日线末两根，三条路径算出的指数涨跌逐位一致（`cargo test -p stocknote-tailpick live_index_feeds_respond -- --ignored` 可现场验证）。新浪 `hq.sinajs.cn` 与东财 `push2` 在本机一律 403/连接失败，所以冗余只做到端点级，没有厂商级。
 - `tailpick-show` 会列出 `DUE SELL`：已买入但买入日早于今天、还没记卖出的信号（隔日超短提醒）。
 - 闸门：主要指数任一 ≤ -2%，或全市场下跌占比 > 80%（宽度用东财全 A 单次 clist 计数，沪深北不重复；失败退回快照）→ 当日不交易。闸门 JSON 标 `index_source`/`breadth_source`（live/snapshot），任一项是快照则 `stale=true`，页面显示「非实时数据」。板块得分 = 涨幅×2 + 主力净流入(亿)×0.5 + 涨停数×3 + 近5日连续性×2；个股叠加涨停基因/低吸 RSI/量比加成，评分复用被 golden gate 逐字节验证的 `review::analyze`；**空 signals（仅靠 bonus 加分）不入选**，买入/证伪条件按实际命中策略生成。
 - 成交纪律：每个信号带 -4% 止损价和 1 万元单位建议股数（整百股）；候选池放宽到 20 只、每板块最多 2 只且分差 >5 才取第二只、按代码全局去重；K 线并发抓取（4 线程，零依赖 `thread::scope`）。

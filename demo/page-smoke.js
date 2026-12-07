@@ -126,6 +126,14 @@ check(
   // The browser export is the input surface; the CLI importer is the sink.
   check('page documents the fills import command', /tailpick-import-fills --file/.test(html));
 
+  // 14:55 re-price: a separate artefact that must never block the page, and
+  // must never be shown for a different trading day.
+  check('page reads the check artefact', /tailpick-check\.json/.test(html));
+  check('check fetch is bounded', /fetchJson\(u,4000\)/.test(html));
+  check('check rows are keyed by code and date-guarded', /lastChecks\[String\(r\.code\)\]=r/.test(html) && /String\(c\.date\)!==dstr/.test(html));
+  check('drift beyond the warn band is highlighted', /ck\.verdict!=='ok'/.test(html));
+  check('pick table grew a check column', /<th>复核价<\/th>/.test(html) && /colSpan=16/.test(html));
+
   console.log(failed ? `\n❌ page smoke FAILED (${failed})` : '\n✅ page smoke PASSED');
   process.exit(failed ? 1 : 0);
 })();

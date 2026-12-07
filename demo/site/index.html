@@ -108,7 +108,7 @@
     <label>选股 <span style="font-weight:400;color:#888">— 买入价/卖出价 直接在这一列填，回车保存（只存在本机浏览器）</span></label>
     <div style="margin:0 0 8px"><button id="btn-tp-export" class="ghost" type="button">导出成交记录 CSV</button> <button id="btn-tp-clear" class="ghost" type="button">清空本机成交记录</button></div>
     <div class="status" style="margin:-4px 0 8px;color:#888">导出后在本机跑 <code>stocknote tailpick-import-fills --file 成交记录_YYYY-MM-DD.csv</code>，把浏览器里的成交价并进数据库，统计/回测/导出就都认它了（重复导入不会重复记账）。</div>
-    <div style="overflow-x:auto"><table id="tp-picks"><thead><tr><th>编号</th><th>代码</th><th>名称</th><th>板块</th><th>信号价</th><th>评分</th><th>信号</th><th>买入条件</th><th>证伪条件</th><th>状态</th><th>买入价</th><th>卖出价</th><th>盈亏%</th><th>止损</th><th>建议股数</th></tr></thead><tbody></tbody></table></div>
+    <div style="overflow-x:auto"><table id="tp-picks"><thead><tr><th>编号</th><th>代码</th><th>名称</th><th>板块</th><th>信号价</th><th>评分</th><th>信号</th><th>买入条件</th><th>证伪条件</th><th>状态</th><th>买入价</th><th>卖出价</th><th>盈亏%</th><th>止损</th><th>建议股数</th><th>复核价</th></tr></thead><tbody></tbody></table></div>
   </div>
   <div class="card">
     <label>回测统计</label>
@@ -303,6 +303,8 @@ const TP_URLS=[
 // health.json is written by every publish run, ok or not. Without it a silent
 // 14:30 failure is indistinguishable from "no signal today".
 const TP_HEALTH_URLS=TP_URLS.map(u=>u.replace(/tailpick\.json$/,'health.json'));
+const TP_CHECK_URLS=TP_URLS.map(u=>u.replace(/tailpick\.json$/,'tailpick-check.json'));
+let lastChecks={};
 async function healthNote(){
   const got=await Promise.all(TP_HEALTH_URLS.map(async u=>{
     try{ return await fetchJson(u,4000); }catch(e){ return null; }
@@ -370,7 +372,7 @@ function tpPriceInput(id,field,val){
 function renderPicks(picks){
   const tb=document.querySelector('#tp-picks tbody'); tb.textContent='';
   if(!Array.isArray(picks)||!picks.length){
-    const tr=document.createElement('tr'); const td=tpCell('暂无数据'); td.colSpan=15;
+    const tr=document.createElement('tr'); const td=tpCell('暂无数据'); td.colSpan=16;
     tr.appendChild(td); tb.appendChild(tr); return;
   }
   for(const p of picks){
@@ -393,6 +395,21 @@ function renderPicks(picks){
     push(tpPriceInput(p.signal_id,'sell',sell));
     push(pnl==null?'—':tpNum(pnl));
     push(tpNum(p.stop_loss)); push(tpNum(p.suggested_shares));
+    // 14:55 re-price: the order goes in 14:50-15:00, so a name that already ran
+    // 1.5% is a worse trade than the one the 14:30 report scored.
+    const ck=lastChecks[String(p.code)];
+    if(ck){
+      const drift=Number(ck.drift_pct);
+      const txt=tpNum(ck.check_price)+' ('+(drift>0?'+':'')+drift.toFixed(2)+'%)';
+      const el=tpCell(txt);
+      el.title = ck.verdict==='chase' ? '已高于信号价，追高买入风险大'
+               : ck.verdict==='fade'  ? '已低于信号价，走弱，可考虑放弃'
+               : '与信号价接近，可按信号价执行';
+      if(ck.verdict!=='ok'){ el.style.color='#c62828'; el.style.fontWeight='600'; }
+      push(el);
+    } else {
+      push('—');
+    }
     tb.appendChild(tr);
     // Reference comes from the signal file itself (no extra fetch, no CORS).
     // The signal price is the right default for a 14:30 buy — today 泸州老窖
@@ -449,7 +466,7 @@ function renderTailpick(d){
     const tb=document.querySelector('#tp-picks tbody');
     if(tb){ tb.textContent='';
       const tr=document.createElement('tr'); const td=document.createElement('td');
-      td.colSpan=15; td.style.cssText='color:#a60;padding:10px';
+      td.colSpan=16; td.style.cssText='color:#a60;padding:10px';
       td.textContent='数据源降级，本次不给出选股结果（避免把概念板块当行业选股）。';
       tr.appendChild(td); tb.appendChild(tr); }
   }else{
@@ -526,6 +543,18 @@ async function loadTailpick(){
     return;
   }
   st.textContent='已加载';
+  // 复核价是 14:55 的独立产物；拿不到就不显示，绝不因此卡住整页。
+  lastChecks={};
+  try{
+    const cg=await Promise.all(TP_CHECK_URLS.map(async u=>{
+      try{ return await fetchJson(u,4000); }catch(e){ return null; }
+    }));
+    for(const c of cg){
+      if(!c||String(c.date)!==dstr) continue;
+      for(const r of (c.rows||[])) lastChecks[String(r.code)]=r;
+      break;
+    }
+  }catch(e){ lastChecks={}; }
   try{ renderTailpick(d); }
   catch(e){ tpReset('数据格式异常：'+e.message); }
 }

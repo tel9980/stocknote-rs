@@ -41,6 +41,7 @@ fn usage() {
         "  stocknote tailpick-import-fills --file FILLS.csv [--db PATH]  merge the page's 成交记录 export into SQLite"
     );
     eprintln!("  stocknote tailpick-show [--db PATH] [--period month|year|all]  signals, fills & PnL stats");
+    eprintln!("  stocknote tailpick-check [--db PATH] [--out FILE]  re-price today's picks at ~14:55 and flag drift");
     eprintln!("  stocknote tailpick-settle [--db PATH]  auto-record next-day result for every past signal");
     eprintln!(
         "  stocknote tailpick-backtest --codes=600000,000001 --from=YYYY-MM-DD --to=YYYY-MM-DD"
@@ -537,6 +538,72 @@ fn run_with_args(args: Vec<String>) -> R {
             db.ensure_schema()?;
             let id = db.add_tailpick_fill(signal_id, side, price, shares, &date)?;
             println!("OK: fill #{id} ({side} {price}) recorded on signal #{signal_id}");
+        }
+        "tailpick-check" => {
+            let db = Database::open(&path)?;
+            db.ensure_schema()?;
+            let today = stocknote_tailpick::today_iso();
+            let rows: Vec<(String, String, f64)> = db
+                .list_tailpick_signals()?
+                .into_iter()
+                .filter(|s| s.1 == today && s.11 != "closed")
+                .map(|s| (s.2, s.3, s.5))
+                .collect();
+            if rows.is_empty() {
+                println!("tailpick-check: no signals for {today} — nothing to re-price");
+                return Ok(());
+            }
+            let checks = stocknote_tailpick::check_picks(&rows);
+            if checks.is_empty() {
+                println!("tailpick-check: quote feed returned nothing; try again in a minute");
+                return Ok(());
+            }
+            println!(
+                "tailpick-check {today} (warn ±{:.1}%)",
+                stocknote_tailpick::CHECK_DRIFT_WARN
+            );
+            for c in &checks {
+                let flag = match c.verdict.as_str() {
+                    "chase" => "追高",
+                    "fade" => "走弱",
+                    _ => "正常",
+                };
+                println!(
+                    "  {} {} 信号 {:.2} → 复核 {:.2}  {:+.2}%  {}",
+                    c.code, c.name, c.signal_price, c.check_price, c.drift_pct, flag
+                );
+            }
+            let warn = checks
+                .iter()
+                .filter(|c| c.verdict != "ok")
+                .map(|c| format!("{} {}", c.code, c.name))
+                .collect::<Vec<_>>();
+            if warn.is_empty() {
+                println!(
+                    "全部在 ±{:.1}% 内，按信号价执行即可",
+                    stocknote_tailpick::CHECK_DRIFT_WARN
+                );
+            } else {
+                println!(
+                    "偏离超过 ±{:.1}%: {}",
+                    stocknote_tailpick::CHECK_DRIFT_WARN,
+                    warn.join("、")
+                );
+            }
+            if let Some(out) = rest
+                .iter()
+                .position(|a| a == "--out")
+                .and_then(|i| rest.get(i + 1))
+            {
+                let payload = serde_json::json!({
+                    "date": today,
+                    "checked_at": chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                    "warn_pct": stocknote_tailpick::CHECK_DRIFT_WARN,
+                    "rows": checks,
+                });
+                std::fs::write(out, serde_json::to_string_pretty(&payload)?)?;
+                println!("wrote {out}");
+            }
         }
         "tailpick-show" => {
             let period = rest
