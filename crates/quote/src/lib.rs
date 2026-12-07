@@ -154,6 +154,13 @@ pub fn parse_quotes_gbk(bytes: &[u8]) -> Vec<Quote> {
 /// Resolve a usable curl binary: PATH first, then the in-repo shim so the
 /// container's missing /usr/bin/curl does not break quote fetching.
 pub fn curl_bin() -> String {
+    // Same override the tailpick publisher uses, so a sandbox without a system
+    // curl (and tests that need a hermetic transport) can point at a shim.
+    if let Ok(c) = std::env::var("STOCKNOTE_CURL") {
+        if !c.is_empty() {
+            return c;
+        }
+    }
     for c in ["curl", "/workspace/stocknote-rs/scripts/curl"] {
         if let Ok(out) = std::process::Command::new(c).arg("--version").output() {
             if out.status.success() {
@@ -285,6 +292,22 @@ mod tests {
             build_stock_url(&["600000".into(), "00700".into()]),
             "https://qt.gtimg.cn/q=sh600000,hk00700"
         );
+    }
+
+    /// The cache used to be read and written through one `if let` expression,
+    /// which kept the guard alive across the else branch: the write side then
+    /// re-entered the same mutex and the process hung on the first miss. Point
+    /// curl at /bin/true so the request "succeeds" with an empty body and the
+    /// miss path runs without touching the network.
+    #[test]
+    fn a_cache_miss_does_not_deadlock_on_the_write_side() {
+        clear_cache();
+        std::env::set_var("STOCKNOTE_CURL", "/bin/true");
+        let codes = vec!["600000".to_string()];
+        let got = fetch_quotes(&codes);
+        std::env::remove_var("STOCKNOTE_CURL");
+        let q = got.expect("an empty body parses to zero quotes");
+        assert!(q.is_empty());
     }
 
     #[test]
