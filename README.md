@@ -77,7 +77,11 @@ stocknote tailpick-export --db /tmp/tailpick.db --format=ledger --out /tmp/entri
 - `tailpick-show` 会列出 `DUE SELL`：已买入但买入日早于今天、还没记卖出的信号（隔日超短提醒）。
 - 闸门：主要指数任一 ≤ -2%，或全市场下跌占比 > 80%（宽度用东财全 A 单次 clist 计数，沪深北不重复；失败退回快照）→ 当日不交易。闸门 JSON 标 `index_source`/`breadth_source`（live/snapshot），任一项是快照则 `stale=true`，页面显示「非实时数据」。板块得分 = 涨幅×2 + 主力净流入(亿)×0.5 + 涨停数×3 + 近5日连续性×2；个股叠加涨停基因/低吸 RSI/量比加成，评分复用被 golden gate 逐字节验证的 `review::analyze`；**空 signals（仅靠 bonus 加分）不入选**，买入/证伪条件按实际命中策略生成。
 - 成交纪律：每个信号带 -4% 止损价和 1 万元单位建议股数（整百股）；候选池放宽到 20 只、每板块最多 2 只且分差 >5 才取第二只、按代码全局去重；K 线并发抓取（4 线程，零依赖 `thread::scope`）。
-- 东财限流/休市：板块接口失败时用本地 `boards.json` + 涨停池兜底，并在 JSON 标 `degraded=true`（页面显示「数据源降级」）；`scripts/tailpick-publish.sh` 用腾讯实时行情时间戳判断交易日，非交易日静默跳过。
+- 数据源链（板块/成分）：**东财 → 新浪行业 → 本地快照**。新浪 `newSinaHy.php` 是**纯行业**分类，天然不会把「昨日连板_含一字」这类概念板块混进候选池；成分用 `Market_Center.getHQNodeData?node=new_xxx` 分页取。只有前两源都失败才落到本地 `boards.json` 并标 `degraded=true`。
+- 口径诚实：新浪只公布**成交额**、没有净流入，所以 `Sector.flow_kind` 会标成 `turnover`，页面显示「成交 X 亿」而不是把成交额冒充净流入。
+- 涨停池兜底：东财 `getTopicZTPool` 挂了时，用本地 `px.json` 逐码判断 `chg >= price_limit_pct(code) - 0.2`（主板 10%、创业板/科创 20%、北交所 30%），不会把北交所 +11% 误判成涨停。
+- 停牌与除权：最后一根 K 线距分析日超过 10 个自然日 → 视为停牌跳过（陈旧窗口照样能算出「很确定」的分数）；相邻收盘价单日变动超过 30% → 视为除权跳空或数据错误，整只票跳过。
+- 东财限流/休市：`scripts/tailpick-publish.sh` 用腾讯实时行情时间戳判断交易日，非交易日静默跳过。
 - 网络工具：`scripts/curl` 是仓库内置的最小 curl（系统无 curl、`/tmp` 会被清理），无需外部依赖。
 - 一键发布：`scripts/tailpick-publish.sh`（跑分析 + 把含真实统计/待卖提醒的 `tailpick.json` 推到 signal-data；flock 防并发、`json.tool` 校验、推送失败非零退出）。
 - 页面新鲜度：fp.1211.cc.cd「尾盘选股」只在 JSON 日期=今天且 `updated≥14:30` 时展示为今日信号，否则提示「等待 14:30 发布」，不把旧文件当今日结果。
@@ -87,6 +91,7 @@ stocknote tailpick-export --db /tmp/tailpick.db --format=ledger --out /tmp/entri
 - 止损与仓位（P1-2）：止损 = 收盘 − 2×ATR，夹在 -1%..-8%；股数 = min(账户 1% 风险预算 / 每股风险, 账户 20% 仓位上限)，取整百股。
 - 总仓位上限：单票 20% 之外再加全组合 50% 上限（`MAX_TOTAL_EXPOSURE`），按评分从高到低吃预算，超出的削减到整百股、连 100 股都放不下就丢弃。三只票同时打满 20% 等于一天压 60% 仓位，这不是分散。
 - 板块去重：同一行业只取一只。`industry_key()` 把「白酒Ⅱ / 白酒Ⅲ」这类分级后缀归一，避免同一行业占满 Top3。
+- 板块来源与降级的关系：新浪行业在位时 `degraded=false`，照常发布；只有东财和新浪同时挂掉才降级，此时发布闸门拦下不发。
 - 降级不发布：板块接口挂掉时 `degraded=true`，此时候选池来自本地 `boards.json`，里面概念板块（如「昨日连板_含一字」）和行业板块混在一起，选出来的其实是「昨天连板的票」。因此 `scripts/tailpick-publish.sh` 遇到 `degraded=true` 直接 SKIP 并保留上一版，页面也不展示选股表——宁可今天没信号，也不发次品。
 - 次日结果自动回填（`tailpick-settle`）：每个信号记录「信号日之后第一根日线」的开高低收，用与回测一致的成本模型算 `pnl_pct` 存入 `tailpick_settles`。这样胜率不再依赖你有没有手工记成交，`tailpick-show` 会同时打印 `AUTO-STATS`（自动）和 `STATS`（手工）两行。
 - 回测真实性（P1-3）：买入加 +0.1% 滑点、卖出减 0.1%；涨停（主板 10%/创业科创 20%/北交所 30%）买不进、跌停卖不出的样本计入 `skipped_unfillable` 并剔除。
@@ -145,7 +150,7 @@ stocknote serve --db /tmp/demo.db --port 8765
 - `web`：页面/健康/404、股票/笔记读写、复盘引擎端到端。
 - `cli`：参数解析（db_path/signal_opts/need）、未知命令报错、help 干净退出。
 - `review`：13 组 golden 行为门禁（逐字节）。
-- `tailpick`：大盘闸门（大跌/宽度/正常 + 分层阈值）、板块排序、两种 K 线形状解析、盈亏统计、ATR 止损与风险预算仓位、总仓位上限、行业去重、次日结果回填、回测成交过滤与分策略归因、导出 CSV/台账 JSON。
+- `tailpick`：大盘闸门（大跌/宽度/正常 + 分层阈值）、板块排序（东财/新浪双源）、两种 K 线形状解析、停牌与除权过滤、盈亏统计、ATR 止损与风险预算仓位、总仓位上限、行业去重、次日结果回填、回测成交过滤与分策略归因、导出 CSV/台账 JSON。
 - `db`：schema 幂等迁移、老库 v8 兼容、事务化批量改价、WAL + busy_timeout（web/定时任务/CLI 并发写不锁死）、成交合法性校验。
 - `web`：本地 HTTP 壳（读超时 30s、API token、写接口、XSS 安全渲染）。
 - `wasm`：浏览器引擎，报告日期从数据推导，缺省不再回退固定常量。

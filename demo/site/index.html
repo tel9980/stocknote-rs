@@ -421,7 +421,9 @@ function renderTailpick(d){
     // chg_live=false means the list came from the offline snapshot: the 0.0 is a
     // placeholder, and printing it as "flat" would be a lie.
     {fmt:x=>x.chg_live===false?'—':tpNum(x.chg)},
-    {fmt:x=>x.chg_live===false?'—':tpNum(x.flow_yi)},
+    // Sina only publishes gross turnover; printing it under "净流入" would
+    // invent a number the source never reported.
+    {fmt:x=>x.chg_live===false?'—':(x.flow_kind==='turnover'?'成交'+tpNum(x.flow_yi)+'亿':tpNum(x.flow_yi))},
     {fmt:x=>tpNum(x.limitups)},{fmt:x=>tpNum(x.continuity)},
     {fmt:x=>tpNum(x.score)}
   ]);
