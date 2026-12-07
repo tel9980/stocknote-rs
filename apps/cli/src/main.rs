@@ -38,6 +38,7 @@ fn usage() {
         "  stocknote tailpick-export [--db PATH] [--format=csv|ledger] [--out FILE]  export signals for order entry / 台账"
     );
     eprintln!("  stocknote tailpick-show [--db PATH] [--period month|year|all]  signals, fills & PnL stats");
+    eprintln!("  stocknote tailpick-settle [--db PATH]  auto-record next-day result for every past signal");
     eprintln!(
         "  stocknote tailpick-backtest --codes=600000,000001 --from=YYYY-MM-DD --to=YYYY-MM-DD"
     );
@@ -480,6 +481,11 @@ fn run_with_args(args: Vec<String>) -> R {
             let db = Database::open(&path)?;
             db.ensure_schema()?;
             let signals = db.list_tailpick_signals()?;
+            let settles: std::collections::HashMap<i64, (String, f64)> = db
+                .list_tailpick_settles()?
+                .into_iter()
+                .map(|r| (r.0, (r.3, r.5)))
+                .collect();
             let mut trades: Vec<stocknote_tailpick::ClosedTrade> = Vec::new();
             let mut pending: Vec<(i64, String, String, f64, String)> = Vec::new();
             let today = chrono::Local::now().format("%Y-%m-%d").to_string();
@@ -546,6 +552,9 @@ fn run_with_args(args: Vec<String>) -> R {
                         }
                     }
                 }
+                if let Some((sd, sp)) = settles.get(&s.0) {
+                    flags.push(format!("auto={sp:+.2}% (信号日{sd})"));
+                }
                 println!(
                     "#{} {} {} {} score={} status={} pnl={} {} stop={:.2} lots={}",
                     s.0,
@@ -573,6 +582,45 @@ fn run_with_args(args: Vec<String>) -> R {
                 stats.period, stats.trades, stats.wins, stats.losses,
                 stats.win_rate, stats.profit_factor, stats.avg_return
             );
+            if !settles.is_empty() {
+                let n = settles.len();
+                let wins = settles.values().filter(|(_, p)| *p > 0.0).count();
+                let sum: f64 = settles.values().map(|(_, p)| *p).sum();
+                println!(
+                    "AUTO-STATS settled={} wins={} win_rate={:.1}% avg_return={:+.2}% (无需手填成交)",
+                    n,
+                    wins,
+                    wins as f64 / n as f64 * 100.0,
+                    sum / n as f64
+                );
+            }
+        }
+        "tailpick-settle" => {
+            // P0-3: the honest scoreboard. Every published signal gets its
+            // next-day bar written back automatically, so the win rate stops
+            // depending on whether the user remembered to type a fill.
+            let db = Database::open(&path)?;
+            db.ensure_schema()?;
+            let n = stocknote_tailpick::settle_signals(&db)?;
+            println!("settled {n} signal(s)");
+            let rows = db.list_tailpick_settles()?;
+            if !rows.is_empty() {
+                let mut wins = 0usize;
+                let mut sum = 0.0f64;
+                for r in &rows {
+                    if r.5 > 0.0 {
+                        wins += 1;
+                    }
+                    sum += r.5;
+                }
+                println!(
+                    "AUTO-STATS settled={} wins={} win_rate={:.1}% avg_return={:+.2}%",
+                    rows.len(),
+                    wins,
+                    wins as f64 / rows.len() as f64 * 100.0,
+                    sum / rows.len() as f64
+                );
+            }
         }
         "tailpick-export" => {
             // P3-1 / P3-2: get the signals out of SQLite in a shape a human can

@@ -114,6 +114,11 @@ check(
   check('only the timeout helper calls fetch()', bare.length <= 1);
   check('helper passes the abort signal', /await fetch\(url,\{signal:ctl\.signal\}\)/.test(html));
 
+  // A degraded board feed mixes concept boards into the industry pool, which
+  // silently turns the strategy into "buy yesterday's limit-ups". The page must
+  // refuse to present picks in that state.
+  check('degraded run suppresses the pick table', /if\(d\.degraded===true\)\{[\s\S]{0,500}?本次不给出选股结果/.test(html));
+
   console.log(failed ? `\n❌ page smoke FAILED (${failed})` : '\n✅ page smoke PASSED');
   process.exit(failed ? 1 : 0);
 })();

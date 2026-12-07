@@ -90,6 +90,11 @@ if d.get('date') != today:
     problems.append("date=%s != today %s" % (d.get('date'), today))
 if d.get('stale'):
     problems.append('stale=true (snapshot fallback, not live data)')
+if d.get('degraded'):
+    # Sector board feed down: the candidate pool comes from the local snapshot,
+    # which mixes concept boards into industries (yesterday's 连板 ended up in
+    # the list). Publishing that is worse than publishing nothing.
+    problems.append('degraded=true (板块非实时，候选池来自本地快照)')
 picks = d.get('picks') or []
 gate = d.get('gate') or {}
 if gate.get('ok') and not picks:

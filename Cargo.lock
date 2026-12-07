@@ -472,6 +472,7 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
+ "stocknote-db",
  "stocknote-quote",
  "stocknote-review",
 ]

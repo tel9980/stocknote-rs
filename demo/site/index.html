@@ -399,7 +399,7 @@ function renderTailpick(d){
   strong.textContent=gate.ok===true?'可交易':'大盘大跌·今日不交易';
   g.appendChild(strong);
   if(gate.reason){ const span=document.createElement('span'); span.textContent=' · '+String(gate.reason); g.appendChild(span); }
-  if(d.degraded===true){ const b=document.createElement('em'); b.style.cssText='color:#a60;font-style:normal;margin-left:8px'; b.textContent='⚠ 数据源降级（本地板块兜底）'; g.appendChild(b); }
+  if(d.degraded===true){ const b=document.createElement('em'); b.style.cssText='color:#a60;font-style:normal;margin-left:8px'; b.textContent='⚠ 数据源降级（本地板块兜底）· 本份信号不发布、不可交易'; g.appendChild(b); }
   if(d.stale===true || gate.index_source==='snapshot' || gate.breadth_source==='snapshot'){
     const b=document.createElement('em'); b.style.cssText='color:#a60;font-style:normal;margin-left:8px';
     b.textContent='⚠ 非实时数据（指数:'+tpVal(gate.index_source)+' 宽度:'+tpVal(gate.breadth_source)+'）';
@@ -425,7 +425,19 @@ function renderTailpick(d){
     {fmt:x=>tpNum(x.limitups)},{fmt:x=>tpNum(x.continuity)},
     {fmt:x=>tpNum(x.score)}
   ]);
-  renderPicks(d.picks);
+  // P0: when the board feed is down the candidate pool falls back to an offline
+  // snapshot where concept boards sit next to industries. That silently turns the
+  // strategy into "buy yesterday's limit-ups", so a degraded run shows no picks.
+  if(d.degraded===true){
+    const tb=document.querySelector('#tp-picks tbody');
+    if(tb){ tb.textContent='';
+      const tr=document.createElement('tr'); const td=document.createElement('td');
+      td.colSpan=15; td.style.cssText='color:#a60;padding:10px';
+      td.textContent='数据源降级，本次不给出选股结果（避免把概念板块当行业选股）。';
+      tr.appendChild(td); tb.appendChild(tr); }
+  }else{
+    renderPicks(d.picks);
+  }
   const s=d.stats||{};
   document.getElementById('tp-stats').textContent=
     `周期 ${tpVal(s.period)} ｜ 交易 ${tpNum(s.trades)} ｜ 盈利 ${tpNum(s.wins)} ｜ 亏损 ${tpNum(s.losses)} ｜ 胜率 ${tpNum(s.win_rate)} ｜ 盈亏比 ${tpNum(s.profit_factor)} ｜ 平均收益 ${tpNum(s.avg_return)}`;
@@ -490,7 +502,7 @@ async function loadTailpick(){
     }else if(now.getHours()*60+now.getMinutes()<14*60+30){
       tpReset('今日 14:30 发布，届时自动刷新（当前文件 '+stamp+'）');
     }else{
-      tpReset('今日信号未发布（最近一次 '+stamp+'），可能是发布被数据新鲜度闸门拦下，请看下方说明');
+      tpReset('今日信号未发布（最近一次 '+stamp+'）。原因通常是数据源降级或行情未更新，闸门主动拒绝发布——宁可没信号，也不发次品。详见下方说明');
     }
     return;
   }

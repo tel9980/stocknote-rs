@@ -61,6 +61,7 @@ stocknote tailpick --db /tmp/tailpick.db --out /tmp/tailpick.json --force
 stocknote tailpick-fill 1 buy 23.50 --shares 100 --date 2026-12-07 --db /tmp/tailpick.db
 stocknote tailpick-fill 1 sell 24.20 --shares 100 --date 2026-12-08 --db /tmp/tailpick.db
 # 次日卖出后看盈亏；--period=month|year|all 做月末/年终统计
+stocknote tailpick-settle --db /tmp/tailpick.db      # 自动回填每个信号的次日结果（无需手填）
 stocknote tailpick-show --db /tmp/tailpick.db --period=month
 # 回测同一份策略：按历史日线逐日滚动，次日收盘卖出（含费）
 stocknote tailpick-backtest --codes=600000,000001 --from=2026-01-01 --to=2026-12-31
@@ -84,6 +85,10 @@ stocknote tailpick-export --db /tmp/tailpick.db --format=ledger --out /tmp/entri
 - 闸门分层（P1-4）：上证/深证 -2.0%，创业板指/科创50 -3.0%，中证500/1000 -2.5%，北证50 -3.5%；按 `跌幅/阈值` 归一化取最差，避免高波动指数日常波动误关。
 - 市场宽度（P1-1）：优先东财实时全A，失败改用本地 `px.json`（零网络），再退 `stats.json` 快照，来源写进 `breadth_source`。
 - 止损与仓位（P1-2）：止损 = 收盘 − 2×ATR，夹在 -1%..-8%；股数 = min(账户 1% 风险预算 / 每股风险, 账户 20% 仓位上限)，取整百股。
+- 总仓位上限：单票 20% 之外再加全组合 50% 上限（`MAX_TOTAL_EXPOSURE`），按评分从高到低吃预算，超出的削减到整百股、连 100 股都放不下就丢弃。三只票同时打满 20% 等于一天压 60% 仓位，这不是分散。
+- 板块去重：同一行业只取一只。`industry_key()` 把「白酒Ⅱ / 白酒Ⅲ」这类分级后缀归一，避免同一行业占满 Top3。
+- 降级不发布：板块接口挂掉时 `degraded=true`，此时候选池来自本地 `boards.json`，里面概念板块（如「昨日连板_含一字」）和行业板块混在一起，选出来的其实是「昨天连板的票」。因此 `scripts/tailpick-publish.sh` 遇到 `degraded=true` 直接 SKIP 并保留上一版，页面也不展示选股表——宁可今天没信号，也不发次品。
+- 次日结果自动回填（`tailpick-settle`）：每个信号记录「信号日之后第一根日线」的开高低收，用与回测一致的成本模型算 `pnl_pct` 存入 `tailpick_settles`。这样胜率不再依赖你有没有手工记成交，`tailpick-show` 会同时打印 `AUTO-STATS`（自动）和 `STATS`（手工）两行。
 - 回测真实性（P1-3）：买入加 +0.1% 滑点、卖出减 0.1%；涨停（主板 10%/创业科创 20%/北交所 30%）买不进、跌停卖不出的样本计入 `skipped_unfillable` 并剔除。
 - 分策略归因（P1-5）：回测输出 `by_strategy`，按 s1/s2/s3/s4 分别给胜率与盈亏因子。
 - 标的过滤（P1-6）：**不做科创板（688/689）、北交所（43x/8xx/920）、ST/*ST/PT、退市整理期（名称含「退」）**。选股候选池、回测、涨停加分三处同时过滤；名称未知时只按代码过滤，不误杀。选股、回测、涨停加分三处同时过滤；闸门也不再参考科创50/北证50——不持有的标的，其暴跌不该关掉主板。
@@ -116,9 +121,9 @@ stocknote serve --db /tmp/demo.db --port 8765
 
 所有 `/api/*` 在设置 token 后需带 `X-StockNote-Token` 头。
 
-## 数据库 schema（v14，9 表 + tailpick 2 表）
+## 数据库 schema（v15，9 表 + tailpick 3 表）
 
-`tailpick_signals`（date+code 唯一，信号/闸门/止损规则/status）与 `tailpick_fills`（signal_id→side/price/shares/date）独立追加，不影响 stock_notes 老库兼容。
+`tailpick_signals`（date+code 唯一，信号/闸门/止损规则/status）、`tailpick_fills`（signal_id→side/price/shares/date）与 `tailpick_settles`（signal_id 主键 → settle_date/open/high/low/close/pnl_pct）独立追加，不影响 stock_notes 老库兼容。
 
 | 表 | 主键 | 关键字段 |
 |---|---|---|
@@ -140,7 +145,7 @@ stocknote serve --db /tmp/demo.db --port 8765
 - `web`：页面/健康/404、股票/笔记读写、复盘引擎端到端。
 - `cli`：参数解析（db_path/signal_opts/need）、未知命令报错、help 干净退出。
 - `review`：13 组 golden 行为门禁（逐字节）。
-- `tailpick`：大盘闸门（大跌/宽度/正常 + 分层阈值）、板块排序、两种 K 线形状解析、盈亏统计、ATR 止损与风险预算仓位、回测成交过滤与分策略归因、导出 CSV/台账 JSON。
+- `tailpick`：大盘闸门（大跌/宽度/正常 + 分层阈值）、板块排序、两种 K 线形状解析、盈亏统计、ATR 止损与风险预算仓位、总仓位上限、行业去重、次日结果回填、回测成交过滤与分策略归因、导出 CSV/台账 JSON。
 - `db`：schema 幂等迁移、老库 v8 兼容、事务化批量改价、WAL + busy_timeout（web/定时任务/CLI 并发写不锁死）、成交合法性校验。
 - `web`：本地 HTTP 壳（读超时 30s、API token、写接口、XSS 安全渲染）。
 - `wasm`：浏览器引擎，报告日期从数据推导，缺省不再回退固定常量。

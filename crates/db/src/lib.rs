@@ -22,6 +22,9 @@ pub enum DbError {
 pub type Result<T> = std::result::Result<T, DbError>;
 
 /// tailpick: one persisted signal plus its gate/executive fields.
+/// (signal_id, code, name, signal_date, close, pnl_pct) — one auto-recorded next-day result.
+pub type TailpickSettle = (i64, String, String, String, f64, f64);
+
 pub type TailpickSignal = (
     i64,
     String,
@@ -712,6 +715,63 @@ impl Database {
     }
 
     /// tailpick: load every signal with its fills, newest first.
+    /// Signals that have no next-day result yet: (id, signal_date, code, price).
+    pub fn tailpick_unsettled(&self) -> Result<Vec<(i64, String, String, f64)>> {
+        let mut st = self.conn.prepare(
+            "SELECT s.id,s.date,s.code,s.signal_price FROM tailpick_signals s
+             LEFT JOIN tailpick_settles t ON t.signal_id=s.id
+             WHERE t.signal_id IS NULL ORDER BY s.date, s.id",
+        )?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    /// Record the first bar after the signal date. Idempotent per signal.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_tailpick_settle(
+        &self,
+        signal_id: i64,
+        settle_date: &str,
+        open: f64,
+        high: f64,
+        low: f64,
+        close: f64,
+        pnl_pct: f64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO tailpick_settles(signal_id,settle_date,open,high,low,close,pnl_pct,computed_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+             ON CONFLICT(signal_id) DO UPDATE SET
+               settle_date=excluded.settle_date, open=excluded.open, high=excluded.high,
+               low=excluded.low, close=excluded.close, pnl_pct=excluded.pnl_pct,
+               computed_at=excluded.computed_at",
+            params![signal_id, settle_date, open, high, low, close, pnl_pct, now_str()],
+        )?;
+        Ok(())
+    }
+
+    /// All settled signals: (signal_id, code, name, signal_date, close, pnl_pct).
+    pub fn list_tailpick_settles(&self) -> Result<Vec<TailpickSettle>> {
+        let mut st = self.conn.prepare(
+            "SELECT t.signal_id,s.code,s.name,s.date,t.close,t.pnl_pct
+             FROM tailpick_settles t JOIN tailpick_signals s ON s.id=t.signal_id
+             ORDER BY t.settle_date DESC",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
     pub fn list_tailpick_signals(&self) -> Result<Vec<TailpickSignal>> {
         let mut st = self.conn.prepare(
         "SELECT id,date,code,name,sector,signal_price,score,signals,buy_conditions,falsify,gate_ok,status,stop_loss,suggested_shares
@@ -945,6 +1005,12 @@ CREATE TABLE IF NOT EXISTS tailpick_fills (
  signal_id INTEGER NOT NULL REFERENCES tailpick_signals(id),
  side TEXT NOT NULL, price REAL NOT NULL, shares REAL NOT NULL DEFAULT 0,
  trade_date TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tailpick_settles (
+ signal_id INTEGER PRIMARY KEY NOT NULL REFERENCES tailpick_signals(id),
+ settle_date TEXT NOT NULL, open REAL NOT NULL, high REAL NOT NULL,
+ low REAL NOT NULL, close REAL NOT NULL, pnl_pct REAL NOT NULL,
+ computed_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_tailpick_signals_date ON tailpick_signals(date);
 CREATE INDEX IF NOT EXISTS idx_tailpick_fills_signal ON tailpick_fills(signal_id);

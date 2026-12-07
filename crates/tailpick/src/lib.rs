@@ -487,14 +487,9 @@ pub fn pick_stocks(
             rows.push((row, name.clone()));
         }
         rows.sort_by_key(|a| std::cmp::Reverse(a.0.score));
-        // P1-8: allow a second name from a sector only if it clearly outranks
-        // the first (>5 pts); global dedup by code happens after collection.
-        let take_n = if rows.len() > 1 && rows[0].0.score.saturating_sub(rows[1].0.score) > 5 {
-            2
-        } else {
-            1
-        };
-        for (row, _name) in rows.into_iter().take(take_n) {
+        // One name per sector: two picks from the same industry are one bet on
+        // the industry, not two independent ideas.
+        for (row, _name) in rows.into_iter().take(1) {
             let signals: Vec<String> = row.sig.iter().map(|s| s.to_string()).collect();
             // Compute strategy text before moving row's String fields into Pick.
             let buy_conditions = trade_conditions(&row, &cfg, true);
@@ -527,10 +522,13 @@ pub fn pick_stocks(
         }
     }
     picks.sort_by_key(|a| std::cmp::Reverse(a.score));
-    // Global dedup by code, then keep up to max.
+    // Global dedup: by code, and by industry — 白酒Ⅱ and 白酒Ⅲ are the same
+    // industry listed twice, so the second one must not sneak in.
     let mut seen = std::collections::HashSet::new();
-    picks.retain(|p| seen.insert(p.code.clone()));
+    let mut seen_industry = std::collections::HashSet::new();
+    picks.retain(|p| seen.insert(p.code.clone()) && seen_industry.insert(industry_key(&p.sector)));
     picks.truncate(max);
+    cap_total_exposure(&mut picks, ACCOUNT_EQUITY, MAX_TOTAL_EXPOSURE);
     picks
 }
 
@@ -692,8 +690,53 @@ pub const ACCOUNT_EQUITY: f64 = 100_000.0;
 pub const RISK_PER_TRADE: f64 = 0.01;
 /// Hard cap on a single position, as a fraction of equity.
 pub const MAX_POSITION: f64 = 0.20;
+/// Whole-book cap: three 20% positions would otherwise be 60% of equity in one
+/// day's signals, all entered at the same time and all exposed to the same tape.
+pub const MAX_TOTAL_EXPOSURE: f64 = 0.50;
 /// Stop distance, in ATRs. Two ATRs sits outside normal noise.
 pub const ATR_STOP_MULT: f64 = 2.0;
+
+/// Industry identity of a sector name.
+///
+/// Eastmoney lists 白酒Ⅱ and 白酒Ⅲ as separate boards for the same industry, and
+/// concept boards ("昨日连板_含一字") are not industries at all. Collapsing the
+/// roman-numeral suffix keeps one pick per real industry.
+pub fn industry_key(name: &str) -> String {
+    let mut k = name.trim().to_string();
+    for suf in ["Ⅲ", "Ⅱ", "III", "II"] {
+        if let Some(stripped) = k.strip_suffix(suf) {
+            k = stripped.trim().to_string();
+            break;
+        }
+    }
+    k
+}
+
+/// Trim the book so the sum of `shares × price` stays within `max_ratio` of
+/// equity. Picks are assumed to be sorted best-first; the tail is reduced to
+/// whole 100-share lots and dropped when nothing tradeable is left.
+pub fn cap_total_exposure(picks: &mut Vec<Pick>, equity: f64, max_ratio: f64) {
+    let mut budget = equity * max_ratio;
+    let mut kept: Vec<Pick> = Vec::with_capacity(picks.len());
+    for mut p in picks.drain(..) {
+        if p.signal_price <= 0.0 || budget <= 0.0 {
+            continue;
+        }
+        let affordable = (budget / p.signal_price / 100.0).floor() as i64 * 100;
+        if affordable < 100 {
+            continue;
+        }
+        if p.suggested_shares > affordable {
+            p.suggested_shares = affordable;
+        }
+        if p.suggested_shares < 100 {
+            continue;
+        }
+        budget -= p.suggested_shares as f64 * p.signal_price;
+        kept.push(p);
+    }
+    *picks = kept;
+}
 
 /// Returns `(stop_price, suggested_shares)` for one pick.
 ///
@@ -865,6 +908,55 @@ pub fn price_limit_pct(code: &str) -> f64 {
     } else {
         10.0
     }
+}
+
+/// Next-day truth for every signal that has none yet.
+///
+/// The strategy is "buy at 14:30, sell the next session", so the only honest
+/// score is what the next bar actually did. Manual fills answer a different
+/// question (what *you* did), and an unfilled signal would otherwise vanish
+/// from the stats — which is how a losing strategy can look like it has no
+/// record at all.
+pub fn settle_signals(db: &stocknote_db::Database) -> Result<usize, String> {
+    settle_with(db, fetch_stock_bars)
+}
+
+/// Same as [`settle_signals`] but with an injectable bar source, so the
+/// settlement logic can be tested without touching the network.
+pub fn settle_with<F>(db: &stocknote_db::Database, bars_of: F) -> Result<usize, String>
+where
+    F: Fn(&str) -> Option<Vec<stocknote_review::Bar>>,
+{
+    let pending = db.tailpick_unsettled().map_err(|e| e.to_string())?;
+    if pending.is_empty() {
+        return Ok(0);
+    }
+    let mut by_code: HashMap<String, Vec<(i64, String, f64)>> = HashMap::new();
+    for (id, date, code, price) in pending {
+        by_code.entry(code).or_default().push((id, date, price));
+    }
+    let mut done = 0usize;
+    for (code, items) in by_code {
+        let Some(bars) = bars_of(&code) else {
+            continue;
+        };
+        for (id, date, price) in items {
+            // First bar strictly after the signal date = the session we exit in.
+            let Some(exit) = bars.iter().find(|b| b.d.as_str() > date.as_str()) else {
+                continue; // signal is today; nothing to settle yet
+            };
+            if price <= 0.0 {
+                continue;
+            }
+            // Same cost model as the backtest, otherwise the scoreboard would
+            // flatter itself against the very thing it is meant to verify.
+            let pnl = net_return_pct(price, exit.c);
+            db.insert_tailpick_settle(id, &exit.d, exit.o, exit.h, exit.l, exit.c, pnl)
+                .map_err(|e| e.to_string())?;
+            done += 1;
+        }
+    }
+    Ok(done)
 }
 
 pub fn run_backtest(codes: &[String], from: &str, to: &str) -> BacktestResult {
@@ -1599,6 +1691,132 @@ mod tests {
         let month = stats_from_trades("month", &trades);
         assert_eq!(month.trades, 2);
     }
+    fn mk_pick(code: &str, sector: &str, price: f64, shares: i64, score: i64) -> Pick {
+        Pick {
+            signal_id: None,
+            code: code.into(),
+            name: code.into(),
+            sector: sector.into(),
+            signal_price: price,
+            score,
+            signals: vec!["s1".into()],
+            buy_conditions: String::new(),
+            falsify: String::new(),
+            status: "signal".into(),
+            buy_price: None,
+            sell_price: None,
+            pnl_pct: None,
+            stop_loss: price * 0.95,
+            suggested_shares: shares,
+            open_price: None,
+            bar_date: String::new(),
+        }
+    }
+
+    #[test]
+    fn settle_records_the_first_bar_after_the_signal_and_skips_today() {
+        let dir = std::env::temp_dir().join(format!("sn-settle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = stocknote_db::Database::open(&dir.join("t.db")).unwrap();
+        db.ensure_schema().unwrap();
+        for (date, code, price) in [
+            ("2026-12-01", "000001", 10.0),
+            ("2026-12-07", "000002", 20.0),
+        ] {
+            db.upsert_tailpick_signal(
+                date,
+                code,
+                "x",
+                "行业",
+                price,
+                80,
+                "s1",
+                "c",
+                "f",
+                true,
+                price * 0.95,
+                100,
+            )
+            .unwrap();
+        }
+        let fake = |code: &str| {
+            let d = if code == "000001" {
+                vec![
+                    ("2026-12-01", 10.0),
+                    ("2026-12-02", 10.5),
+                    ("2026-12-03", 11.0),
+                ]
+            } else {
+                vec![("2026-12-07", 20.0)]
+            };
+            Some(
+                d.into_iter()
+                    .map(|(d, c)| stocknote_review::Bar {
+                        d: d.to_string(),
+                        o: c,
+                        h: c,
+                        l: c,
+                        c,
+                        v: 1.0,
+                    })
+                    .collect(),
+            )
+        };
+        let n = settle_with(&db, fake).unwrap();
+        // Only the 12-01 signal has a later bar; the 12-07 one is still open.
+        assert_eq!(n, 1);
+        let rows = db.list_tailpick_settles().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].3, "2026-12-01");
+        assert!((rows[0].4 - 10.5).abs() < 1e-9);
+        assert!(
+            rows[0].5 > 0.0 && rows[0].5 < 5.0,
+            "net of costs, {}",
+            rows[0].5
+        );
+        // Idempotent: a second run has nothing left to do.
+        assert_eq!(settle_with(&db, |_| None).unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn industry_key_collapses_roman_tiers() {
+        assert_eq!(industry_key("白酒Ⅱ"), "白酒");
+        assert_eq!(industry_key("白酒Ⅲ"), "白酒");
+        assert_eq!(industry_key("白酒"), "白酒");
+        assert_eq!(industry_key("白色家电"), "白色家电");
+    }
+
+    #[test]
+    fn exposure_cap_trims_to_whole_lots_and_drops_the_rest() {
+        // 100k equity, 50% cap: two 20% names fit, the third must shrink or go.
+        let mut picks = vec![
+            mk_pick("600000", "银行", 10.0, 2000, 90), // 20_000
+            mk_pick("600001", "保险", 20.0, 1000, 80), // 20_000
+            mk_pick("600002", "券商", 50.0, 400, 70),  // 20_000 -> only 100 shares fit
+        ];
+        cap_total_exposure(&mut picks, 100_000.0, 0.50);
+        assert_eq!(picks.len(), 3);
+        assert_eq!(picks[2].suggested_shares, 200); // 10_000 left / 50 = 200
+        let total: f64 = picks
+            .iter()
+            .map(|p| p.suggested_shares as f64 * p.signal_price)
+            .sum();
+        assert!(total <= 50_000.0 + 1e-9, "exposure {total} exceeded cap");
+    }
+
+    #[test]
+    fn exposure_cap_drops_a_name_that_cannot_fill_one_lot() {
+        let mut picks = vec![
+            mk_pick("600000", "银行", 10.0, 5000, 90), // 50_000 -> eats the budget
+            mk_pick("600001", "保险", 999.0, 100, 80),
+        ];
+        cap_total_exposure(&mut picks, 100_000.0, 0.50);
+        assert_eq!(picks.len(), 1);
+        assert_eq!(picks[0].code, "600000");
+    }
+
     #[test]
     fn sector_flags_whether_the_quote_is_real() {
         let raw = vec![
