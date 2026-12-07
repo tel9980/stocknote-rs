@@ -588,10 +588,52 @@ fn run_with_args(args: Vec<String>) -> R {
             // across several holding periods — the question is whether the
             // signal is real and the horizon is wrong.
             // Evenly spaced, not the first N: those all sit in one board.
-            let codes = sample_codes(&rest, 150);
+            // `--warehouse` runs the same test on every code the local daily
+            // warehouse holds, instead of a 150-name sample of 5400.
+            let warehouse = rest.iter().any(|a| a == "--warehouse");
+            let bars_db = if warehouse {
+                let db = Database::open(&path)?;
+                db.ensure_schema()?;
+                Some(db)
+            } else {
+                None
+            };
+            let codes = if let Some(db) = &bars_db {
+                let mut c = db.daily_bar_codes(80)?;
+                c.retain(|x| stocknote_tailpick::is_tradable_board(x));
+                c
+            } else {
+                sample_codes(&rest, 150)
+            };
             if codes.is_empty() {
-                return Err("tailpick-tags needs --codes=A,B or --universe=N".into());
+                return Err("tailpick-tags needs --codes=A,B, --universe=N or --warehouse".into());
             }
+            let bars_of = |code: &str| -> Option<Vec<stocknote_review::Bar>> {
+                match &bars_db {
+                    Some(db) => {
+                        let rows = db.daily_bars_for(code, "", "").ok()?;
+                        if rows.len() < 61 {
+                            return None;
+                        }
+                        Some(
+                            rows.iter()
+                                .map(|b| stocknote_review::Bar {
+                                    d: b.date.clone(),
+                                    o: b.open,
+                                    h: b.high,
+                                    l: b.low,
+                                    c: b.close,
+                                    v: b.volume as f64,
+                                })
+                                .collect(),
+                        )
+                    }
+                    None => stocknote_tailpick::fetch_stock_bars_adjusted(
+                        code,
+                        stocknote_tailpick::Adjust::Qfq,
+                    ),
+                }
+            };
             let from = rest
                 .iter()
                 .find_map(|a| a.strip_prefix("--from="))
@@ -618,7 +660,7 @@ fn run_with_args(args: Vec<String>) -> R {
                 stocknote_tailpick::UNTESTABLE_TAGS.join("、")
             );
             for hold in holds.iter().copied() {
-                let rows = stocknote_tailpick::tag_backtest(&codes, from, to, hold);
+                let rows = stocknote_tailpick::tag_backtest_with(&codes, from, to, hold, &bars_of);
                 let base = rows.first().map(|r| r.baseline_avg).unwrap_or(0.0);
                 println!("  hold={hold} 天  基线 {base:+.3}%/笔");
                 for r in &rows {
@@ -1106,6 +1148,53 @@ fn run_with_args(args: Vec<String>) -> R {
             db.backup_to(&out)?;
             let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
             println!("OK: backup -> {} ({size} bytes)", out.display());
+        }
+        "tdx-sync" => {
+            // One ZIP per trading day carries the whole market's daily bars, which
+            // is how a backtest stops being a 150-name sample of 5400.
+            let from = rest
+                .iter()
+                .find_map(|a| a.strip_prefix("--from="))
+                .map(|v| v.to_string());
+            let to = rest
+                .iter()
+                .find_map(|a| a.strip_prefix("--to="))
+                .map(|v| v.to_string());
+            let force = rest.iter().any(|a| a == "--force");
+            let today = stocknote_tailpick::today_iso();
+            let from = from.unwrap_or_else(|| today.clone());
+            let to = to.unwrap_or_else(|| from.clone());
+            let mut db = Database::open(&path)?;
+            db.ensure_schema()?;
+            let have: std::collections::HashSet<String> =
+                db.daily_bar_dates()?.into_iter().collect();
+            let mut synced = 0usize;
+            let mut rows = 0usize;
+            for day in stocknote_tdx::calendar_days(&from, &to)? {
+                if !force && have.contains(&day) {
+                    continue;
+                }
+                match stocknote_tdx::fetch_package(&day) {
+                    Ok(Some(bytes)) => {
+                        let ymd = stocknote_tdx::compact_date(&day)
+                            .ok_or_else(|| format!("bad date {day}"))?;
+                        let bars = stocknote_tdx::parse_package(&bytes, &ymd)?;
+                        let n = db.upsert_daily_bars(&bars)?;
+                        synced += 1;
+                        rows += n;
+                        println!("{day}: {n} bars ({} KB)", bytes.len() / 1024);
+                    }
+                    Ok(None) => println!("{day}: no package (not a trading day)"),
+                    Err(e) => println!("{day}: {e}"),
+                }
+            }
+            println!("synced {synced} day(s), {rows} row(s)");
+        }
+        "tdx-stats" => {
+            let db = Database::open(&path)?;
+            db.ensure_schema()?;
+            let (days, codes, first, last) = db.daily_bars_stats()?;
+            println!("daily_bars: {days} trading day(s), {codes} code(s), {first} .. {last}");
         }
         "tailpick-blacklist" => {
             // Fundamental landmines a chart cannot show: a loss warning filed

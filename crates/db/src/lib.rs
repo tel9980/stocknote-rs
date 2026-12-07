@@ -6,7 +6,7 @@
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use std::path::Path;
-use stocknote_model::{NoteAsset, NoteItem, Quote, StockItem, StockTrade, Tag};
+use stocknote_model::{DayBar, NoteAsset, NoteItem, Quote, StockItem, StockTrade, Tag};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -848,6 +848,103 @@ impl Database {
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(Into::into)
     }
+    /// Store one trading day's cross-section from the 通达信 package. Idempotent:
+    /// re-syncing a day overwrites it, so a partial download cannot leave a
+    /// half-day behind.
+    pub fn upsert_daily_bars(&mut self, bars: &[DayBar]) -> Result<usize> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut st = tx.prepare(
+                "INSERT INTO daily_bars (code,date,name,open,high,low,close,volume,amount)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+                 ON CONFLICT(code,date) DO UPDATE SET
+                   name=excluded.name, open=excluded.open, high=excluded.high,
+                   low=excluded.low, close=excluded.close,
+                   volume=excluded.volume, amount=excluded.amount",
+            )?;
+            for b in bars {
+                st.execute(params![
+                    b.code,
+                    b.date,
+                    b.name,
+                    b.open,
+                    b.high,
+                    b.low,
+                    b.close,
+                    b.volume as i64,
+                    b.amount
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(bars.len())
+    }
+
+    /// One security's series, oldest first. `from`/`to` are `YYYY-MM-DD` and
+    /// inclusive; pass `""` for an open end.
+    pub fn daily_bars_for(&self, code: &str, from: &str, to: &str) -> Result<Vec<DayBar>> {
+        let lo = if from.is_empty() { "0000-00-00" } else { from };
+        let hi = if to.is_empty() { "9999-99-99" } else { to };
+        let mut st = self.conn.prepare(
+            "SELECT code,date,name,open,high,low,close,volume,amount FROM daily_bars
+             WHERE code=?1 AND date>=?2 AND date<=?3 ORDER BY date",
+        )?;
+        let rows = st.query_map(params![code, lo, hi], |r| {
+            Ok(DayBar {
+                code: r.get(0)?,
+                date: r.get(1)?,
+                name: r.get(2)?,
+                open: r.get(3)?,
+                high: r.get(4)?,
+                low: r.get(5)?,
+                close: r.get(6)?,
+                volume: r.get::<_, i64>(7)? as u64,
+                amount: r.get(8)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    /// Every code with at least `min_days` bars, so a backtest can run on the
+    /// whole market instead of a sample of it.
+    pub fn daily_bar_codes(&self, min_days: usize) -> Result<Vec<String>> {
+        let mut st = self.conn.prepare(
+            "SELECT code FROM daily_bars GROUP BY code HAVING COUNT(*) >= ?1 ORDER BY code",
+        )?;
+        let rows = st.query_map(params![min_days as i64], |r| r.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    /// Every date already in the warehouse, so a re-sync can skip them.
+    pub fn daily_bar_dates(&self) -> Result<Vec<String>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT DISTINCT date FROM daily_bars ORDER BY date")?;
+        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    /// `(trading_days, codes, first_date, last_date)`.
+    pub fn daily_bars_stats(&self) -> Result<(usize, usize, String, String)> {
+        let (days, codes, first, last) = self.conn.query_row(
+            "SELECT COUNT(DISTINCT date), COUNT(DISTINCT code),
+                    COALESCE(MIN(date),''), COALESCE(MAX(date),'')
+             FROM daily_bars",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as usize,
+                    r.get::<_, i64>(1)? as usize,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            },
+        )?;
+        Ok((days, codes, first, last))
+    }
 }
 
 /// Drift DateTime = INTEGER milliseconds since epoch. Return the number as a
@@ -1067,6 +1164,20 @@ CREATE INDEX IF NOT EXISTS idx_tailpick_fills_signal ON tailpick_fills(signal_id
 CREATE INDEX IF NOT EXISTS idx_stock_items_code ON stock_items(code);
 CREATE INDEX IF NOT EXISTS idx_stock_trades_stock_id ON stock_trades(stock_id);
 CREATE INDEX IF NOT EXISTS idx_note_assets_note_id ON note_assets(note_id);
+
+CREATE TABLE IF NOT EXISTS daily_bars (
+  code   TEXT NOT NULL,
+  date   TEXT NOT NULL,
+  name   TEXT NOT NULL DEFAULT '',
+  open   REAL NOT NULL,
+  high   REAL NOT NULL,
+  low    REAL NOT NULL,
+  close  REAL NOT NULL,
+  volume INTEGER NOT NULL,
+  amount REAL NOT NULL,
+  PRIMARY KEY (code, date)
+);
+CREATE INDEX IF NOT EXISTS idx_daily_bars_date ON daily_bars(date);
 "#;
 
 #[cfg(test)]
@@ -1148,6 +1259,50 @@ mod tests {
             c_near_update_at: now,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn daily_bars_upsert_is_idempotent_and_queryable_by_window() {
+        let dir = std::env::temp_dir().join(format!("sn-wh-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut db = Database::open(&dir.join("wh.db")).unwrap();
+        db.ensure_schema().unwrap();
+
+        let day = |date: &str, close: f64| DayBar {
+            code: "600519".into(),
+            name: "\u{8d35}\u{5dde}\u{8305}\u{53f0}".into(),
+            date: date.into(),
+            open: close - 1.0,
+            high: close + 2.0,
+            low: close - 2.0,
+            close,
+            volume: 1_000,
+            amount: 1.5e6,
+        };
+        db.upsert_daily_bars(&[day("2026-12-03", 10.0), day("2026-12-04", 11.0)])
+            .unwrap();
+        // Re-syncing a day overwrites it instead of duplicating it.
+        db.upsert_daily_bars(&[day("2026-12-04", 12.0)]).unwrap();
+
+        let all = db.daily_bars_for("600519", "", "").unwrap();
+        assert_eq!(all.len(), 2, "{all:?}");
+        assert_eq!(all[1].close, 12.0);
+        assert_eq!(all[1].volume, 1_000);
+
+        let window = db
+            .daily_bars_for("600519", "2026-12-04", "2026-12-04")
+            .unwrap();
+        assert_eq!(window.len(), 1);
+        assert_eq!(window[0].close, 12.0);
+
+        assert_eq!(db.daily_bar_codes(2).unwrap(), vec!["600519".to_string()]);
+        assert!(db.daily_bar_codes(3).unwrap().is_empty());
+        assert_eq!(db.daily_bar_dates().unwrap().len(), 2);
+        let (days, codes, first, last) = db.daily_bars_stats().unwrap();
+        assert_eq!(
+            (days, codes, first.as_str(), last.as_str()),
+            (2, 1, "2026-12-03", "2026-12-04")
+        );
     }
 
     #[test]

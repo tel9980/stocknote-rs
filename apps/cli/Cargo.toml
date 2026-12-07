@@ -18,5 +18,6 @@ stocknote-import = { path = "../../crates/import" }
 stocknote-signal = { path = "../../crates/signal" }
 stocknote-web = { path = "../../crates/web" }
 stocknote-tailpick = { path = "../../crates/tailpick" }
+stocknote-tdx = { path = "../../crates/tdx" }
 serde_json = "1"
 chrono = "0.4"

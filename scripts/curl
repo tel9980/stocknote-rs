@@ -46,7 +46,7 @@ except Exception as e:
     if os.environ.get('STOCKNOTE_CURL_DEBUG'):
         print(f'curl-shim: {url} -> {code} {e}', file=sys.stderr)
 
-if out:
+if out and out != '-':
     open(out, 'wb').write(body)
 else:
     sys.stdout.buffer.write(body)

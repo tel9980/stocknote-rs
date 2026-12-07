@@ -122,3 +122,20 @@ pub struct Quote {
     pub pb_ratio: Option<String>,
     pub total_market_cap: Option<String>,
 }
+
+/// One security's daily bar as published in the 通达信 end-of-day package.
+/// Volume is in **shares** (股) for every board here, unlike the Tencent kline
+/// feed where 科创板 is shares and everything else is 手 — never mix the two
+/// series without converting.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DayBar {
+    pub code: String,
+    pub name: String,
+    pub date: String,
+    pub open: f64,
+    pub high: f64,
+    pub low: f64,
+    pub close: f64,
+    pub volume: u64,
+    pub amount: f64,
+}

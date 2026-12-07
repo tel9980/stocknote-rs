@@ -1,0 +1,11 @@
+[package]
+name = "stocknote-tdx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+stocknote-model = { path = "../model" }
+stocknote-quote = { path = "../quote" }
+chrono = { version = "0.4", features = ["clock"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }

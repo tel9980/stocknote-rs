@@ -107,12 +107,29 @@ pub struct TagStat {
 /// with no tag filter. Without it, "放量上攻 averages +0.2%" is unreadable:
 /// the whole sample might average +0.3%.
 pub fn tag_backtest(codes: &[String], from: &str, to: &str, hold_days: usize) -> Vec<TagStat> {
+    tag_backtest_with(codes, from, to, hold_days, &|code| {
+        crate::fetch_stock_bars_adjusted(code, crate::Adjust::Qfq)
+    })
+}
+
+/// Same measurement over an injected bar source, so the same test can run on a
+/// local warehouse (the whole market) instead of one HTTP call per stock.
+pub fn tag_backtest_with<F>(
+    codes: &[String],
+    from: &str,
+    to: &str,
+    hold_days: usize,
+    bars_of: &F,
+) -> Vec<TagStat>
+where
+    F: Fn(&str) -> Option<Vec<stocknote_review::Bar>>,
+{
     let mut per_tag: std::collections::HashMap<&'static str, Vec<f64>> =
         std::collections::HashMap::new();
     let mut baseline: Vec<f64> = Vec::new();
 
     for code in codes {
-        let Some(bars) = crate::fetch_stock_bars_adjusted(code, crate::Adjust::Qfq) else {
+        let Some(bars) = bars_of(code) else {
             continue;
         };
         for i in 1..bars.len().saturating_sub(hold_days) {
