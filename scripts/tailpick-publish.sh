@@ -20,6 +20,10 @@ mkdir -p "$(dirname "$DB")"
 # Every run, successful or not, leaves out/health.json in signal-data. Without
 # it a silent 14:30 failure looks identical to "no signal today": the page just
 # shows yesterday's file and nobody knows whether the job even ran.
+# /tmp survives between runs, so a clone left over from yesterday would be
+# behind origin and every push would be rejected as non-fast-forward. Drop it
+# once per run; ensure_clone then clones exactly once.
+rm -rf "$DATA"
 ensure_clone() {
   if [ ! -d "$DATA/.git" ]; then
     rm -rf "$DATA"
@@ -56,7 +60,12 @@ push_health() { # status stage message
     git config user.name  "tailpick-bot"
     git config user.email "tailpick-bot@users.noreply.github.com"
     git add out/health.json
-    git diff --cached --quiet && exit 0
+    # `git diff --cached --quiet && exit 0` would skip the commit on exactly
+    # the run that has something to commit (quiet exits 1 when staged changes
+    # exist), so branch explicitly instead.
+    if git diff --cached --quiet; then
+      exit 0
+    fi
     git commit -q -m "chore: 尾盘选股 health $1 @ $(date +%H:%M)"
     git push -q origin main
   ) || echo "NOTE: health 上报推送失败（不影响主流程）"
