@@ -105,7 +105,8 @@
     <div style="overflow-x:auto"><table id="tp-sectors"><thead><tr><th>代码</th><th>名称</th><th>涨跌%</th><th>净流入(亿)</th><th>涨停数</th><th>连板</th><th>评分</th></tr></thead><tbody></tbody></table></div>
   </div>
   <div class="card">
-    <label>选股</label>
+    <label>选股 <span style="font-weight:400;color:#888">— 买入价/卖出价 直接在这一列填，回车保存（只存在本机浏览器）</span></label>
+    <div style="margin:0 0 8px"><button id="btn-tp-export" class="ghost" type="button">导出成交记录 CSV</button> <button id="btn-tp-clear" class="ghost" type="button">清空本机成交记录</button></div>
     <div style="overflow-x:auto"><table id="tp-picks"><thead><tr><th>编号</th><th>代码</th><th>名称</th><th>板块</th><th>信号价</th><th>评分</th><th>信号</th><th>买入条件</th><th>证伪条件</th><th>状态</th><th>买入价</th><th>卖出价</th><th>盈亏%</th><th>止损</th><th>建议股数</th></tr></thead><tbody></tbody></table></div>
   </div>
   <div class="card">
@@ -327,7 +328,60 @@ function tpFillRows(tableId,items,cols){
     tb.appendChild(tr);
   }
 }
+// ── 成交价（本机保存）──
+// The site is static, so fills live in localStorage: per-browser, no account.
+// The CLI writes the same numbers into tailpick_fills when you are at a terminal.
+const FILL_KEY='stocknote.tp_fills';
+let lastTailpick=null;
+function tpFills(){ try{ return JSON.parse(localStorage.getItem(FILL_KEY)||'{}'); }catch(e){ return {}; } }
+function tpFillOf(id){ return tpFills()[String(id)]||{}; }
+function tpSetFill(id,field,val){
+  const all=tpFills(), k=String(id), cur=all[k]||{};
+  const num=parseFloat(val);
+  if(isFinite(num)&&num>0) cur[field]=num; else delete cur[field];
+  if(Object.keys(cur).length) all[k]=cur; else delete all[k];
+  try{ localStorage.setItem(FILL_KEY,JSON.stringify(all)); }catch(e){}
+  return cur;
+}
+function tpPriceInput(id,field,val){
+  const inp=document.createElement('input');
+  inp.type='number'; inp.step='0.01'; inp.min='0'; inp.style.cssText='width:78px;padding:2px 4px';
+  inp.value=val==null?'':String(val);
+  inp.placeholder='填成交价';
+  inp.title='填完按回车或点别处保存（只存在本机浏览器）';
+  inp.onchange=()=>{ tpSetFill(id,field,inp.value); renderTailpick(lastTailpick); };
+  return inp;
+}
+function renderPicks(picks){
+  const tb=document.querySelector('#tp-picks tbody'); tb.textContent='';
+  if(!Array.isArray(picks)||!picks.length){
+    const tr=document.createElement('tr'); const td=tpCell('暂无数据'); td.colSpan=15;
+    tr.appendChild(td); tb.appendChild(tr); return;
+  }
+  for(const p of picks){
+    const f=tpFillOf(p.signal_id);
+    const buy = f.buy!=null?f.buy:(p.buy_price!=null?p.buy_price:null);
+    const sell= f.sell!=null?f.sell:(p.sell_price!=null?p.sell_price:null);
+    const pnl = (buy&&sell)?((sell-buy)/buy*100):null;
+    const st  = sell!=null?'已卖出':(buy!=null?'持仓中':tpVal(p.status));
+    const tr=document.createElement('tr');
+    const push=(el)=>{ if(typeof el==='string') el=tpCell(el); tr.appendChild(el); };
+    push(p.signal_id!=null?'#'+p.signal_id:'-');
+    push(tpVal(p.code)); push(tpVal(p.name)); push(tpVal(p.sector));
+    push(tpNum(p.signal_price)); push(tpNum(p.score));
+    push(Array.isArray(p.signals)&&p.signals.length?p.signals.map(tpVal).join(' / '):'-');
+    push(tpCell(tpVal(p.buy_conditions),'wrap'));
+    push(tpCell(tpVal(p.falsify),'wrap'));
+    push(st);
+    push(tpPriceInput(p.signal_id,'buy',buy));
+    push(tpPriceInput(p.signal_id,'sell',sell));
+    push(pnl==null?'—':tpNum(pnl));
+    push(tpNum(p.stop_loss)); push(tpNum(p.suggested_shares));
+    tb.appendChild(tr);
+  }
+}
 function renderTailpick(d){
+  lastTailpick=d;
   document.getElementById('tp-updated').textContent=tpVal(d.updated);
   const gate=d.gate||{};
   const g=document.getElementById('tp-gate');
@@ -362,16 +416,7 @@ function renderTailpick(d){
     {fmt:x=>tpNum(x.limitups)},{fmt:x=>tpNum(x.continuity)},
     {fmt:x=>tpNum(x.score)}
   ]);
-  tpFillRows('tp-picks',d.picks,[
-    {fmt:x=>x.signal_id!=null?'#'+x.signal_id:'-'},
-    {fmt:x=>tpVal(x.code)},{fmt:x=>tpVal(x.name)},{fmt:x=>tpVal(x.sector)},
-    {fmt:x=>tpNum(x.signal_price)},{fmt:x=>tpNum(x.score)},
-    {fmt:x=>Array.isArray(x.signals)&&x.signals.length?x.signals.map(tpVal).join(' / '):'-'},
-    {fmt:x=>tpVal(x.buy_conditions),cls:'wrap'},
-    {fmt:x=>tpVal(x.falsify),cls:'wrap'},
-    {fmt:x=>tpVal(x.status)},{fmt:x=>tpNum(x.buy_price)},{fmt:x=>tpNum(x.sell_price)},
-    {fmt:x=>tpNum(x.pnl_pct)},{fmt:x=>tpNum(x.stop_loss)},{fmt:x=>tpNum(x.suggested_shares)}
-  ]);
+  renderPicks(d.picks);
   const s=d.stats||{};
   document.getElementById('tp-stats').textContent=
     `周期 ${tpVal(s.period)} ｜ 交易 ${tpNum(s.trades)} ｜ 盈利 ${tpNum(s.wins)} ｜ 亏损 ${tpNum(s.losses)} ｜ 胜率 ${tpNum(s.win_rate)} ｜ 盈亏比 ${tpNum(s.profit_factor)} ｜ 平均收益 ${tpNum(s.avg_return)}`;
@@ -444,6 +489,30 @@ async function loadTailpick(){
   try{ renderTailpick(d); }
   catch(e){ tpReset('数据格式异常：'+e.message); }
 }
+// 成交记录只在本机，导出成 CSV 方便贴到台账或 Excel。
+document.getElementById('btn-tp-export').onclick=()=>{
+  const all=tpFills(), rows=[['编号','代码','名称','信号价','买入价','卖出价','盈亏%','股数']];
+  for(const p of (lastTailpick&&lastTailpick.picks)||[]){
+    const f=all[String(p.signal_id)]||{};
+    if(f.buy==null&&f.sell==null) continue;
+    const pnl=(f.buy&&f.sell)?((f.sell-f.buy)/f.buy*100).toFixed(2):'';
+    rows.push([p.signal_id,p.code,p.name,p.signal_price,f.buy??'',f.sell??'',pnl,p.suggested_shares??'']);
+  }
+  if(rows.length===1){ alert('还没有填写任何成交价'); return; }
+  const csv=rows.map(r=>r.map(v=>{
+    const t=String(v==null?'':v);
+    return /[",\n]/.test(t)?'"'+t.replace(/"/g,'""')+'"':t;
+  }).join(',')).join('\n');
+  const blob=new Blob(['\ufeff'+csv],{type:'text/csv;charset=utf-8'});
+  const a=document.createElement('a'); a.href=URL.createObjectURL(blob);
+  a.download='成交记录_'+new Date().toISOString().slice(0,10)+'.csv'; a.click();
+  URL.revokeObjectURL(a.href);
+};
+document.getElementById('btn-tp-clear').onclick=()=>{
+  if(!confirm('清空本机保存的所有买入/卖出价？')) return;
+  try{ localStorage.removeItem(FILL_KEY); }catch(e){}
+  if(lastTailpick) renderTailpick(lastTailpick);
+};
 loadTailpick(); // 页面加载时预取尾盘选股信号
 init().catch(e=>{document.getElementById('status').textContent='❌ '+e.message;});
 </script>

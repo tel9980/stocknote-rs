@@ -88,6 +88,7 @@ stocknote tailpick-export --db /tmp/tailpick.db --format=ledger --out /tmp/entri
 - 分策略归因（P1-5）：回测输出 `by_strategy`，按 s1/s2/s3/s4 分别给胜率与盈亏因子。
 - 标的过滤（P1-6）：**不做科创板（688/689）、北交所（43x/8xx/920）、ST/*ST/PT、退市整理期（名称含「退」）**。选股候选池、回测、涨停加分三处同时过滤；名称未知时只按代码过滤，不误杀。选股、回测、涨停加分三处同时过滤；闸门也不再参考科创50/北证50——不持有的标的，其暴跌不该关掉主板。
 - 名称回填：板块成分接口降级时只拿得到代码，用 `names.json` 回填，避免发布出「代码无名」的信号。
+- 成交价录入（两条路，字段一致）：网页版在选股表的「买入价 / 卖出价」两列直接填，回车即存 `localStorage`（只在本机，无账号）；终端用 `stocknote tailpick-fill <编号> <buy|sell> <价格> --shares N`，写入 `tailpick_fills` 表并参与 `tailpick-show` 的盈亏统计。
 
 ## 本地 Web 界面
 
