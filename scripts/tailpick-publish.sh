@@ -79,6 +79,16 @@ if ! flock -n 9; then
   exit 0
 fi
 
+# Manual kill switch. Checked before anything else, because "stop publishing
+# right now" is the one instruction that must never wait for an analysis run.
+HALT_FILE="${TAILPICK_HALT:-$(dirname "$DB")/HALT.json}"
+if [ -f "$HALT_FILE" ]; then
+  REASON="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("reason","手动暂停"))' "$HALT_FILE" 2>/dev/null || echo 手动暂停)"
+  echo "HALTED: $REASON"
+  push_health "halted" "manual" "$REASON"
+  exit 0
+fi
+
 # 14:55 复核价模式：把当天信号按最新价再报一次，用来决定"还追不追"。
 # 只写 out/tailpick-check.json，不碰 tailpick.json，也不改库里的信号。
 if [ "${1:-}" = "--check" ]; then

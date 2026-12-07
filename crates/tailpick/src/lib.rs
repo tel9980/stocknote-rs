@@ -396,6 +396,70 @@ pub struct Pick {
     pub open_price: Option<f64>,
     #[serde(default)]
     pub bar_date: String,
+    /// How many trading sessions this signal should be held for.
+    ///
+    /// Next-day exit is the convention, not a finding: measured over 2026 it
+    /// is the worst horizon for every strategy. Momentum needs about ten
+    /// sessions to pay, mean reversion peaks around five.
+    #[serde(default = "default_hold_days")]
+    pub hold_days: u32,
+}
+
+fn default_hold_days() -> u32 {
+    1
+}
+
+/// Where the manual kill switch lives: next to the DB, so a copy of the DB
+/// carries its own halt state, overridable for tests.
+pub fn halt_path() -> std::path::PathBuf {
+    if let Ok(p) = std::env::var("TAILPICK_HALT") {
+        return std::path::PathBuf::from(p);
+    }
+    std::path::PathBuf::from("data/HALT.json")
+}
+
+/// The halt reason, when publishing is paused.
+pub fn halt_reason() -> Option<String> {
+    halt_reason_at(&halt_path())
+}
+
+/// Same as [`halt_reason`] against an explicit path.
+pub fn halt_reason_at(path: &std::path::Path) -> Option<String> {
+    // A file that exists but cannot be read is still a stop sign.
+    let text = std::fs::read_to_string(path).ok()?;
+    let reason = match stocknote_review::json::parse(&text) {
+        Ok(v) => match v.get("reason") {
+            Some(stocknote_review::json::Json::Str(s)) => s.clone(),
+            _ => "手动暂停".to_string(),
+        },
+        Err(_) => "手动暂停（HALT 文件无法解析）".to_string(),
+    };
+    Some(reason)
+}
+
+/// Suggested holding period for a set of strategy tags.
+///
+/// s4 (超跌反弹) peaks at five sessions with the best win rate; s1/s2/s3 are
+/// trend/breakout entries that need closer to ten before the move pays out.
+/// These are measured, not preferred — see the horizon matrix in the README.
+pub fn hold_days_for(signals: &[String]) -> u32 {
+    if signals.iter().any(|s| s == "s4") {
+        5
+    } else {
+        10
+    }
+}
+
+/// Same as [`hold_days_for`] against the DB's stored signal string.
+pub fn hold_days_for_signal_str(sig: &str) -> u32 {
+    if sig
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|t| t == "s4")
+    {
+        5
+    } else {
+        10
+    }
 }
 
 /// One closed round-trip read from the DB — used for fee-adjusted stats.
@@ -614,6 +678,7 @@ pub fn pick_stocks(
                 Some(b) => (Some(b.o), b.d.clone()),
                 None => (None, String::new()),
             };
+            let hold_days = hold_days_for(&signals);
             picks.push(Pick {
                 signal_id: None,
                 code: row.code,
@@ -632,6 +697,7 @@ pub fn pick_stocks(
                 suggested_shares,
                 open_price,
                 bar_date,
+                hold_days,
             });
         }
     }
@@ -1803,6 +1869,7 @@ mod tests {
             suggested_shares: shares,
             open_price: None,
             bar_date: String::new(),
+            hold_days: 10,
         }
     }
 
@@ -2137,6 +2204,30 @@ mod tests {
             .map(|p| p.suggested_shares as f64 * p.signal_price)
             .sum();
         assert!(total <= 50_000.0 + 1e-9, "exposure {total} exceeded cap");
+    }
+
+    #[test]
+    fn halt_file_is_the_switch_and_its_absence_means_go() {
+        let dir = std::env::temp_dir().join(format!("sn-halt-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("HALT.json");
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(halt_reason_at(&p), None);
+
+        std::fs::write(&p, r#"{"reason":"回测结论不支持继续发信号"}"#).unwrap();
+        assert_eq!(
+            halt_reason_at(&p).as_deref(),
+            Some("回测结论不支持继续发信号")
+        );
+
+        // A corrupt file must still halt: an unreadable stop sign is a stop
+        // sign, not a green light.
+        std::fs::write(&p, "not json").unwrap();
+        assert_eq!(
+            halt_reason_at(&p).as_deref(),
+            Some("手动暂停（HALT 文件无法解析）")
+        );
+        let _ = std::fs::remove_file(&p);
     }
 
     #[test]

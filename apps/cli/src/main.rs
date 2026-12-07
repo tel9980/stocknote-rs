@@ -47,6 +47,10 @@ fn usage() {
     eprintln!("  stocknote backup [--db PATH] [--out FILE]  consistent snapshot (VACUUM INTO); keeps the last 7 by default");
     eprintln!("  stocknote tailpick-horizons [--universe=N | --codes=A,B] [--from=] [--to=] [--hold=1,3,5,10]  same signals, different exits");
     eprintln!("  stocknote tailpick-tags [--universe=N | --codes=A,B] [--from=] [--to=] [--hold=1,3,5] [--split]  backtest the pipeline's quant tags; --split halves the window");
+    eprintln!(
+        "  stocknote tailpick-halt [--reason=...]  stop publishing signals (manual kill switch)"
+    );
+    eprintln!("  stocknote tailpick-resume               resume publishing");
     eprintln!("  stocknote tailpick-heat [--universe=N | --codes=A,B] [--lookback=20] [--hold=5] [--out=FILE]  which strategy family has been working lately");
     eprintln!(
         "  stocknote tailpick-backtest --codes=600000,000001 --from=YYYY-MM-DD --to=YYYY-MM-DD"
@@ -690,6 +694,36 @@ fn run_with_args(args: Vec<String>) -> R {
                 );
             }
         }
+        "tailpick-halt" => {
+            // A kill switch has to be usable in ten seconds, at 14:29, by
+            // someone who is not sure what is wrong. So: one file, no state.
+            let reason = rest
+                .iter()
+                .find_map(|a| a.strip_prefix("--reason="))
+                .unwrap_or("手动暂停")
+                .to_string();
+            let path = stocknote_tailpick::halt_path();
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            let payload = serde_json::json!({
+                "at": chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                "date": chrono::Local::now().format("%Y-%m-%d").to_string(),
+                "reason": reason,
+            });
+            std::fs::write(&path, serde_json::to_string_pretty(&payload)?)?;
+            println!("HALTED {} — {}", path.display(), reason);
+            println!("发布脚本会拒绝出票；恢复用 stocknote tailpick-resume");
+        }
+        "tailpick-resume" => {
+            let path = stocknote_tailpick::halt_path();
+            if path.exists() {
+                std::fs::remove_file(&path)?;
+                println!("RESUMED — removed {}", path.display());
+            } else {
+                println!("already running (no {} present)", path.display());
+            }
+        }
         "tailpick-heat" => {
             // Momentum and mean reversion take turns; neither pays in both
             // stretches. So the useful 14:30 question is which family is
@@ -878,6 +912,7 @@ fn run_with_args(args: Vec<String>) -> R {
                 })
                 .collect();
             for s in &signals {
+                let mut hold_note: Option<String> = None;
                 let fills = db.tailpick_fills_for(s.0)?;
                 let mut buy = None;
                 let mut sell = None;
@@ -904,11 +939,32 @@ fn run_with_args(args: Vec<String>) -> R {
                         close_date: sd.clone(),
                     });
                 } else if let Some((b, bd)) = &buy {
-                    if bd < &today {
+                    // Hold to the strategy's measured horizon, in sessions —
+                    // not "sell tomorrow", which the horizon matrix showed is
+                    // the worst exit for every strategy.
+                    let hold = stocknote_tailpick::hold_days_for_signal_str(&s.7);
+                    let due = stocknote_tailpick::session_after(bd, hold);
+                    let elapsed = stocknote_tailpick::sessions_between(bd, &today);
+                    let is_due = match (&due, elapsed) {
+                        (Some(d), _) => today >= *d,
+                        (None, Some(e)) => e >= hold as usize,
+                        (None, None) => bd < &today,
+                    };
+                    if is_due {
                         pending.push((s.0, s.2.clone(), s.3.clone(), *b, bd.clone()));
+                    } else if let Some(e) = elapsed {
+                        hold_note = Some(match &due {
+                            Some(d) => format!("hold={e}/{hold}天 due={d}"),
+                            // The due date needs future sessions to exist; on
+                            // the signal's own day there is nothing to count to.
+                            None => format!("hold={e}/{hold}天 到期日待定"),
+                        });
                     }
                 }
                 let mut flags = Vec::new();
+                if let Some(n) = hold_note {
+                    flags.push(n);
+                }
                 if let Some((b, _)) = &buy {
                     if let Some(px) = live_px.get(&s.2) {
                         let float = stocknote_tailpick::net_return_pct(*b, *px);
@@ -939,7 +995,7 @@ fn run_with_args(args: Vec<String>) -> R {
             if !pending.is_empty() {
                 println!("DUE SELL ({}):", pending.len());
                 for (id, code, name, price, bd) in &pending {
-                    println!("  #{id} {code} {name} buy={price} on {bd} — 次日应卖出，请补 tailpick-fill {id} sell <价>");
+                    println!("  #{id} {code} {name} buy={price} on {bd} — 已到持有期，请补 tailpick-fill {id} sell <价>");
                 }
             }
             let stats = stocknote_tailpick::stats_from_trades(&period, &trades);

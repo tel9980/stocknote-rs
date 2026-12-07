@@ -73,6 +73,39 @@ pub fn last_bar_on_or_before(bars: &[stocknote_review::Bar], end: &str) -> Optio
         .map(|b| b.d.clone())
 }
 
+/// The trading date `n` sessions after `start`, read off the index calendar.
+///
+/// Counting calendar days would fire the sell reminder on a Saturday, or three
+/// days early across a holiday — the holding period is in sessions, so it has
+/// to be measured in sessions.
+pub fn session_after(start: &str, n: u32) -> Option<String> {
+    let bars = fetch_index_bars(MARKET_PROBE_SYMBOL)?;
+    session_after_in(&bars, start, n)
+}
+
+/// Same as [`session_after`] against a supplied index series.
+pub fn session_after_in(bars: &[stocknote_review::Bar], start: &str, n: u32) -> Option<String> {
+    let idx = bars.iter().position(|b| b.d.as_str() >= start)?;
+    bars.get(idx + n as usize).map(|b| b.d.clone())
+}
+
+/// How many sessions have elapsed between two dates, by the index calendar.
+pub fn sessions_between(start: &str, today: &str) -> Option<usize> {
+    let bars = fetch_index_bars(MARKET_PROBE_SYMBOL)?;
+    sessions_between_in(&bars, start, today)
+}
+
+/// Same as [`sessions_between`] against a supplied index series.
+pub fn sessions_between_in(
+    bars: &[stocknote_review::Bar],
+    start: &str,
+    today: &str,
+) -> Option<usize> {
+    let from = bars.iter().position(|b| b.d.as_str() >= start)?;
+    let to = bars.iter().rposition(|b| b.d.as_str() <= today)?;
+    Some(to.saturating_sub(from))
+}
+
 /// A >30% close-to-close move is not a limit move on any A-share board; it is an
 /// ex-rights gap or a data error. Either way the bar series cannot be compared
 /// across the gap, so the code is skipped rather than silently mis-scored.
@@ -350,4 +383,69 @@ pub fn market_last_session() -> Option<String> {
             fetch_index_bars(MARKET_PROBE_SYMBOL).and_then(|bars| bars.last().map(|b| b.d.clone()))
         })
         .clone()
+}
+
+#[cfg(test)]
+mod calendar_tests {
+    use super::*;
+
+    fn series(dates: &[&str]) -> Vec<stocknote_review::Bar> {
+        dates
+            .iter()
+            .enumerate()
+            .map(|(i, d)| stocknote_review::Bar {
+                d: (*d).to_string(),
+                o: 10.0,
+                h: 10.1,
+                l: 9.9,
+                c: 10.0 + i as f64,
+                v: 1.0e6,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn holding_period_counts_sessions_across_a_holiday() {
+        // A 15-day gap between 02-13 and 03-02 (Spring Festival) must count as
+        // one session, not fifteen days: the exit is "five sessions later",
+        // and that is 03-06 whether or not a holiday sits in the middle.
+        let bars = series(&[
+            "2026-02-12",
+            "2026-02-13",
+            "2026-03-02",
+            "2026-03-03",
+            "2026-03-04",
+            "2026-03-05",
+            "2026-03-06",
+        ]);
+        assert_eq!(
+            session_after_in(&bars, "2026-02-13", 5).as_deref(),
+            Some("2026-03-06")
+        );
+        assert_eq!(
+            sessions_between_in(&bars, "2026-02-13", "2026-03-06"),
+            Some(5)
+        );
+        // Not enough future bars yet: no due date rather than a wrong one.
+        assert_eq!(session_after_in(&bars, "2026-03-05", 5), None);
+        // A date before the series starts clamps to the first bar.
+        assert_eq!(
+            sessions_between_in(&bars, "2020-01-01", "2026-03-02"),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn hold_days_follows_the_measured_horizon() {
+        assert_eq!(crate::hold_days_for(&["s4".into()]), 5);
+        assert_eq!(crate::hold_days_for(&["s1".into(), "s3".into()]), 10);
+        assert_eq!(crate::hold_days_for(&[]), 10);
+        assert_eq!(crate::hold_days_for_signal_str("s4 超跌反弹"), 5);
+        assert_eq!(
+            crate::hold_days_for_signal_str("s1 多头排列 + s3 放量突破"),
+            10
+        );
+        // Must not match a longer token that merely contains "s4".
+        assert_eq!(crate::hold_days_for_signal_str("s40"), 10);
+    }
 }

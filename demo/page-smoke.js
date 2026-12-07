@@ -132,7 +132,7 @@ check(
   check('check fetch is bounded', /fetchJson\(u,4000\)/.test(html));
   check('check rows are keyed by code and date-guarded', /lastChecks\[String\(r\.code\)\]=r/.test(html) && /String\(c\.date\)!==dstr/.test(html));
   check('drift beyond the warn band is highlighted', /ck\.verdict!=='ok'/.test(html));
-  check('pick table grew a check column', /<th>复核价<\/th>/.test(html) && /colSpan=16/.test(html));
+  check('pick table grew a check column', /<th>复核价<\/th>/.test(html) && /colSpan=17/.test(html));
 
   // Fundamental landmines: the veto must be visible, otherwise a name that
   // vanished from the list looks like a bug rather than a decision.
@@ -149,6 +149,10 @@ check(
 
   // The heat strip exists to stop the page implying one fixed strategy is best:
   // the two families alternate, so it must name the current one and say so.
+  // The exit rule is a measured horizon, not the "sell tomorrow" convention.
+  check('pick table shows the holding period', /<th>持有<\/th>/.test(html) && /p\.hold_days/.test(html));
+  check('banner says the exit is not next day', /到期再卖（不是次日）/.test(html));
+
   check('page renders the strategy heat strip', /id="tp-heat"/.test(html));
   check('heat strip is populated from tailpick.json', /renderHeat\(d\)/.test(html));
   check('heat strip refuses to pose as a forecast', /不代表接下来还是它/.test(html));

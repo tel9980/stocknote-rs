@@ -111,7 +111,7 @@
     <div class="status" style="margin:-4px 0 8px;color:#888">导出后在本机跑 <code>stocknote tailpick-import-fills --file 成交记录_YYYY-MM-DD.csv</code>，把浏览器里的成交价并进数据库，统计/回测/导出就都认它了（重复导入不会重复记账）。</div>
     <div id="tp-black" style="margin:10px 0;padding:8px 10px;background:#fff8e1;border-left:3px solid #f9a825;font-size:13px;display:none"></div>
     <div id="tp-heat" style="margin:10px 0;padding:8px 10px;background:#f3e5f5;border-left:3px solid #8e24aa;font-size:13px;display:none"></div>
-    <div style="overflow-x:auto"><table id="tp-picks"><thead><tr><th>编号</th><th>代码</th><th>名称</th><th>板块</th><th>信号价</th><th>评分</th><th>信号</th><th>买入条件</th><th>证伪条件</th><th>状态</th><th>买入价</th><th>卖出价</th><th>盈亏%</th><th>止损</th><th>建议股数</th><th>复核价</th></tr></thead><tbody></tbody></table></div>
+    <div style="overflow-x:auto"><table id="tp-picks"><thead><tr><th>编号</th><th>代码</th><th>名称</th><th>板块</th><th>信号价</th><th>评分</th><th>信号</th><th>买入条件</th><th>证伪条件</th><th>状态</th><th>买入价</th><th>卖出价</th><th>盈亏%</th><th>持有</th><th>止损</th><th>建议股数</th><th>复核价</th></tr></thead><tbody></tbody></table></div>
   </div>
   <div class="card">
     <label>回测统计</label>
@@ -316,6 +316,7 @@ async function healthNote(){
   for(const x of got){ if(x && (!h || String(x.updated||'')>String(h.updated||''))) h=x; }
   if(!h) return '';
   const when=tpVal(h.updated).replace('T',' ').slice(0,16);
+  if(h.status==='halted') return ` ｜ 已手动暂停发布${h.message?'：'+h.message:''}（恢复用 stocknote tailpick-resume）`;
   if(h.status==='ok') return ` ｜ 最近一次任务 ${when} 已成功发布`;
   return ` ｜ 最近一次任务 ${when} 未发布（${tpVal(h.stage)}）${h.message?'：'+h.message:''}`;
 }
@@ -375,7 +376,7 @@ function tpPriceInput(id,field,val){
 function renderPicks(picks){
   const tb=document.querySelector('#tp-picks tbody'); tb.textContent='';
   if(!Array.isArray(picks)||!picks.length){
-    const tr=document.createElement('tr'); const td=tpCell('暂无数据'); td.colSpan=16;
+    const tr=document.createElement('tr'); const td=tpCell('暂无数据'); td.colSpan=17;
     tr.appendChild(td); tb.appendChild(tr); return;
   }
   for(const p of picks){
@@ -397,6 +398,10 @@ function renderPicks(picks){
     push(buyInp);
     push(tpPriceInput(p.signal_id,'sell',sell));
     push(pnl==null?'—':tpNum(pnl));
+    const hd=Number(p.hold_days)||0;
+    const hEl=tpCell(hd?hd+' 天':'-');
+    if(hd){ hEl.title='按 2026 年实测，这个策略在 '+hd+' 个交易日的持有期上表现最好；次日卖出是最差的选择'; }
+    push(hEl);
     push(tpNum(p.stop_loss)); push(tpNum(p.suggested_shares));
     // 14:55 re-price: the order goes in 14:50-15:00, so a name that already ran
     // 1.5% is a worse trade than the one the 14:30 report scored.
@@ -440,7 +445,13 @@ function renderTodo(d){
   } else {
     const names=picks.map(p=>tpVal(p.code)+' '+tpVal(p.name)+' '+tpNum(p.signal_price)).join(' · ');
     parts.push('今天 '+picks.length+' 只：'+names+'。');
-    parts.push('14:55 复核后再下单，明天 15:10 前卖出。');
+    // The exit is the strategy's measured horizon, not "tomorrow": next-day
+    // selling was never tested and is the worst horizon for every strategy.
+    const holds=picks.map(p=>Number(p.hold_days)||0).filter(n=>n>0);
+    const hmin=holds.length?Math.min.apply(null,holds):0;
+    const hmax=holds.length?Math.max.apply(null,holds):0;
+    const span=hmin===hmax?('持有 '+hmin+' 个交易日'):('持有 '+hmin+'–'+hmax+' 个交易日');
+    parts.push('14:55 复核后再下单，'+span+'，到期再卖（不是次日）。');
   }
   const checked=Object.keys(lastChecks).length;
   if(checked){
@@ -544,7 +555,7 @@ function renderTailpick(d){
     const tb=document.querySelector('#tp-picks tbody');
     if(tb){ tb.textContent='';
       const tr=document.createElement('tr'); const td=document.createElement('td');
-      td.colSpan=16; td.style.cssText='color:#a60;padding:10px';
+      td.colSpan=17; td.style.cssText='color:#a60;padding:10px';
       td.textContent='数据源降级，本次不给出选股结果（避免把概念板块当行业选股）。';
       tr.appendChild(td); tb.appendChild(tr); }
   }else{
