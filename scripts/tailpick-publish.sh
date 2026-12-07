@@ -129,6 +129,19 @@ if [ "${QD}" != "${COMPACT}" ]; then
   exit 0
 fi
 
+# 0.5) 每日快照：settles 表只存在本地，文件丢了记分板就没了。
+# VACUUM INTO 是 WAL 库唯一一致的拷贝方式；保留最近 7 份。
+if [ -f "$DB" ]; then
+  BK_DIR="$(dirname "$DB")/backups"
+  mkdir -p "$BK_DIR"
+  if cargo run -q -p stocknote-cli -- backup --db "$DB" --out "$BK_DIR/tailpick-$(date +%Y%m%d).db" >/dev/null 2>&1; then
+    ls -1t "$BK_DIR"/tailpick-*.db 2>/dev/null | tail -n +8 | while read -r old; do rm -f "$old"; done
+    echo "OK: 数据库快照 $(date +%Y%m%d)"
+  else
+    echo "NOTE: 数据库快照失败（不影响主流程）"
+  fi
+fi
+
 # 1) 跑分析，产出 JSON（信号落到本地 DB，供 tailpick-show/tailpick-fill 统计）
 cd "$ROOT"
 # The live index/breadth feeds are the only rate-limited calls. A single 429 at

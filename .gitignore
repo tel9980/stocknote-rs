@@ -4,3 +4,4 @@
 
 # Cloudflare Pages deploy cache (local only)
 demo/site/.wrangler/
+data/backups/

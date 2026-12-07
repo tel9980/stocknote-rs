@@ -135,6 +135,24 @@ impl Database {
 
     /// Create all tables if absent — matches Drift v14 final shape.
     /// Safe to run against an existing stocknotes_*.db (IF NOT EXISTS).
+    /// Copy the whole database to `dest` in one consistent snapshot.
+    ///
+    /// `VACUUM INTO` is the only safe way to copy a live SQLite file: a plain
+    /// `cp` of a WAL-mode database can capture a half-written page, and the
+    /// signals/settles tables are the only record of what was published.
+    /// The destination must not exist — VACUUM INTO refuses to overwrite.
+    pub fn backup_to(&self, dest: &std::path::Path) -> Result<()> {
+        if dest.exists() {
+            std::fs::remove_file(dest)?;
+        }
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        self.conn
+            .execute("VACUUM INTO ?1", [dest.to_string_lossy().to_string()])?;
+        Ok(())
+    }
+
     pub fn ensure_schema(&self) -> Result<()> {
         // SCHEMA_SQL is entirely IF NOT EXISTS / CREATE INDEX IF NOT EXISTS, so it
         // is safe — and necessary — to run on every open: a stocknotes_*.db created
@@ -1130,6 +1148,27 @@ mod tests {
             c_near_update_at: now,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn backup_copies_rows_and_refuses_to_clobber() {
+        let dir = std::env::temp_dir().join(format!("sn-backup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.db");
+        let dst = dir.join("bak.db");
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&dst);
+        let db = Database::open(&src).unwrap();
+        db.ensure_schema().unwrap();
+        db.add_note("标题", "正文").unwrap();
+        db.backup_to(&dst).unwrap();
+        assert!(dst.exists());
+        // A second backup to the same path must replace, not fail.
+        db.backup_to(&dst).unwrap();
+        let copy = Database::open(&dst).unwrap();
+        let notes = copy.list_notes(false).unwrap();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

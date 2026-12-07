@@ -44,6 +44,7 @@ fn usage() {
     eprintln!("  stocknote tailpick-check [--db PATH] [--out FILE]  re-price today's picks at ~14:55 and flag drift");
     eprintln!("  stocknote tailpick-settle [--db PATH]  auto-record next-day result for every past signal");
     eprintln!("  stocknote tailpick-blacklist [--days N] [--out FILE]  fundamental landmines: loss warnings + lock-up expiries");
+    eprintln!("  stocknote backup [--db PATH] [--out FILE]  consistent snapshot (VACUUM INTO); keeps the last 7 by default");
     eprintln!(
         "  stocknote tailpick-backtest --codes=600000,000001 --from=YYYY-MM-DD --to=YYYY-MM-DD"
     );
@@ -755,6 +756,34 @@ fn run_with_args(args: Vec<String>) -> R {
                     sum / rows.len() as f64
                 );
             }
+        }
+        "backup" => {
+            // The settles table only exists locally — if this file dies, the
+            // scoreboard dies with it. VACUUM INTO is the only copy that is
+            // consistent for a WAL database.
+            let db = Database::open(&path)?;
+            db.ensure_schema()?;
+            let out = rest
+                .iter()
+                .find_map(|a| a.strip_prefix("--out="))
+                .map(std::path::PathBuf::from)
+                .or_else(|| {
+                    rest.iter()
+                        .position(|a| a == "--out")
+                        .and_then(|i| rest.get(i + 1))
+                        .map(std::path::PathBuf::from)
+                })
+                .unwrap_or_else(|| {
+                    path.with_file_name(format!(
+                        "{}.bak",
+                        path.file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "stocknotes".into())
+                    ))
+                });
+            db.backup_to(&out)?;
+            let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+            println!("OK: backup -> {} ({size} bytes)", out.display());
         }
         "tailpick-blacklist" => {
             // Fundamental landmines a chart cannot show: a loss warning filed

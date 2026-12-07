@@ -73,11 +73,14 @@ stocknote tailpick-export --db /tmp/tailpick.db --format=csv --out /tmp/picks.cs
 stocknote tailpick-export --db /tmp/tailpick.db --format=ledger --out /tmp/entries.json
 # 把网页里填的成交价并进库（重复导入不会重复记账）
 stocknote tailpick-import-fills --file 成交记录_2026-12-07.csv --db /tmp/tailpick.db
+# 数据库快照（VACUUM INTO，WAL 下唯一一致的拷贝方式）
+stocknote backup --db /tmp/tailpick.db --out /tmp/tailpick-bak.db
 # 14:55 复核价：14:30 的信号到真下单时可能已经跑了，先看漂移再决定追不追
 stocknote tailpick-check --db /tmp/tailpick.db --out /tmp/tailpick-check.json
 ```
 
 - 盈亏口径：**净收益 = (卖出/买入 - 1 - 双边万2.5佣金 - 卖出千1印花税) × 100%**；月末/年终按**卖出平仓日**归期。页面上统计直接来自本地 DB 的真实成交，不再写死为 0。`tailpick-show` 对未平仓信号用腾讯实时现价算浮盈，触及 -4% 止损价打 `STOP` 标记。
+- 每日快照：`tailpick_settles` 只存在本地库，文件丢了记分板就没了。发布脚本每次运行先 `stocknote backup` 到 `data/backups/tailpick-YYYYMMDD.db`，保留最近 7 份。用 `VACUUM INTO` 而不是 `cp`——WAL 模式下直接拷文件可能拿到写了一半的页。
 - 基本面排雷（`tailpick-blacklist`）：K 线看不出「今晚公告首亏」「明天解禁 30% 流通盘」这类事，但隔夜持有会实打实吃到。清单来自东财公开数据中心的两个报表（`RPT_PUBLIC_OP_NEWPREDICT` 业绩预告、`RPT_LIFT_STAGE` 限售解禁），**判定在 Rust 里做**：只认 `首亏/续亏`（硬排除）与 `预减/增亏`（只提示），业绩预告只取近 30 天内公告的（更早的已被price in），解禁取未来 7 天内且占比 ≥3% 流通盘的。为什么不走妙想那种自然语言取数：查「预亏」会连「减亏」（其实是改善）一起返回，语义不可靠；而这两个报表接口是本机可达的确定性 JSON。结果写 `out/blacklist.json`；`tailpick.json` 里带 `blacklisted` 字段，页面在选股表上方分两档列出「已排除」和「仅提示」的票与原因——不显示就等于暗箱操作。今天实测 26 只（全是解禁），当天候选池无命中。
 - 复核价（14:55）：信号 14:30 生成、14:50-15:00 才下单，中间半小时的价差决定了「追不追」。`tailpick-check` 用最新价重报一次，`drift = (复核价 - 信号价)/信号价`，超过 **±1.5%** 标为 `chase`（已涨，追高风险大）或 `fade`（已跌，走弱可放弃），结果写 `out/tailpick-check.json`，页面在「复核价」列显示并标红。定时任务 `scripts/tailpick-publish.sh --check` 每交易日 14:55 跑；它只写这一个文件，不改信号、不改库。
 - 行情源冗余：`qt.gtimg.cn` → `sqt.gtimg.cn` → `web.ifzq.gtimg.cn` 日线末两根，三条路径算出的指数涨跌逐位一致（`cargo test -p stocknote-tailpick live_index_feeds_respond -- --ignored` 可现场验证）。新浪 `hq.sinajs.cn` 与东财 `push2` 在本机一律 403/连接失败，所以冗余只做到端点级，没有厂商级。
