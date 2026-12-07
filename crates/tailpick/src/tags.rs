@@ -225,11 +225,27 @@ fn midpoint(from: &str, to: &str) -> Option<String> {
 /// Run the same walk-forward on both halves of `[from, to]` and report which
 /// tags change sign.
 pub fn tag_split(codes: &[String], from: &str, to: &str, hold_days: usize) -> Vec<SplitStat> {
+    tag_split_with(codes, from, to, hold_days, &|code| {
+        crate::fetch_stock_bars_adjusted(code, crate::Adjust::Qfq)
+    })
+}
+
+/// Half-split over an injected bar source (see [`tag_backtest_with`]).
+pub fn tag_split_with<F>(
+    codes: &[String],
+    from: &str,
+    to: &str,
+    hold_days: usize,
+    bars_of: &F,
+) -> Vec<SplitStat>
+where
+    F: Fn(&str) -> Option<Vec<stocknote_review::Bar>>,
+{
     let Some(mid) = midpoint(from, to) else {
         return Vec::new();
     };
-    let first = tag_backtest(codes, from, &mid, hold_days);
-    let second = tag_backtest(codes, &mid, to, hold_days);
+    let first = tag_backtest_with(codes, from, &mid, hold_days, bars_of);
+    let second = tag_backtest_with(codes, &mid, to, hold_days, bars_of);
 
     let mut out = Vec::new();
     for f in &first {

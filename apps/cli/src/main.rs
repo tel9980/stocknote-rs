@@ -608,26 +608,37 @@ fn run_with_args(args: Vec<String>) -> R {
             if codes.is_empty() {
                 return Err("tailpick-tags needs --codes=A,B, --universe=N or --warehouse".into());
             }
+            // Read each series once: with 5570 codes and several holding periods the
+            // per-hold re-query dominates the runtime otherwise.
+            let warehouse_bars: std::collections::HashMap<String, Vec<stocknote_review::Bar>> =
+                match &bars_db {
+                    Some(db) => codes
+                        .iter()
+                        .filter_map(|code| {
+                            let rows = db.daily_bars_for(code, "", "").ok()?;
+                            if rows.len() < 61 {
+                                return None;
+                            }
+                            Some((
+                                code.clone(),
+                                rows.iter()
+                                    .map(|b| stocknote_review::Bar {
+                                        d: b.date.clone(),
+                                        o: b.open,
+                                        h: b.high,
+                                        l: b.low,
+                                        c: b.close,
+                                        v: b.volume as f64,
+                                    })
+                                    .collect(),
+                            ))
+                        })
+                        .collect(),
+                    None => std::collections::HashMap::new(),
+                };
             let bars_of = |code: &str| -> Option<Vec<stocknote_review::Bar>> {
                 match &bars_db {
-                    Some(db) => {
-                        let rows = db.daily_bars_for(code, "", "").ok()?;
-                        if rows.len() < 61 {
-                            return None;
-                        }
-                        Some(
-                            rows.iter()
-                                .map(|b| stocknote_review::Bar {
-                                    d: b.date.clone(),
-                                    o: b.open,
-                                    h: b.high,
-                                    l: b.low,
-                                    c: b.close,
-                                    v: b.volume as f64,
-                                })
-                                .collect(),
-                        )
-                    }
+                    Some(_) => warehouse_bars.get(code).cloned(),
                     None => stocknote_tailpick::fetch_stock_bars_adjusted(
                         code,
                         stocknote_tailpick::Adjust::Qfq,
@@ -678,7 +689,8 @@ fn run_with_args(args: Vec<String>) -> R {
                 // A full-period average can be carried entirely by one regime.
                 // Halving the window is the cheapest way to find out.
                 for hold in holds.iter().copied() {
-                    let parts = stocknote_tailpick::tag_split(&codes, from, to, hold);
+                    let parts =
+                        stocknote_tailpick::tag_split_with(&codes, from, to, hold, &bars_of);
                     if parts.is_empty() {
                         println!("  hold={hold} 天  分半样本不足，跳过");
                         continue;
