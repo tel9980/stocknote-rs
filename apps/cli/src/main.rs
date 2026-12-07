@@ -29,6 +29,12 @@ fn usage() {
     eprintln!(
         "  stocknote signal-show <file> [--dir PATH] [--limit N]  pretty-print a cached JSON"
     );
+    eprintln!("TAILPICK (尾盘选股 · 14:30 信号 + 次日卖出):");
+    eprintln!("  stocknote tailpick [--db PATH] [--out FILE] [--force]  run 14:30 analysis & save signals");
+    eprintln!(
+        "  stocknote tailpick-fill <signal_id> <buy|sell> <price> [--shares N] [--date YYYY-MM-DD]"
+    );
+    eprintln!("  stocknote tailpick-show [--db PATH] [--period month|year|all]  signals, fills & PnL stats");
 }
 
 fn db_path(mut args: impl Iterator<Item = String>) -> (PathBuf, Vec<String>) {
@@ -281,6 +287,143 @@ fn run_with_args(args: Vec<String>) -> R {
             if pretty.lines().count() > limit {
                 println!("... (truncated, use --limit N)");
             }
+        }
+        "tailpick" => {
+            use stocknote_tailpick::run_analysis;
+            let out_path: Option<PathBuf> = tail
+                .iter()
+                .skip_while(|a| *a != "--out")
+                .nth(1)
+                .map(PathBuf::from);
+            let force = tail.iter().any(|a| a == "--force");
+            let result = run_analysis();
+            let db = Database::open(&path)?;
+            db.ensure_schema()?;
+            if !force {
+                let existing = db.list_tailpick_signals()?;
+                if existing.iter().any(|r| r.1 == result.date) {
+                    println!(
+                        "tailpick {}: signals already saved; use --force to overwrite",
+                        result.date
+                    );
+                }
+            }
+            if result.gate.ok {
+                for p in &result.picks {
+                    db.upsert_tailpick_signal(
+                        &result.date,
+                        &p.code,
+                        &p.name,
+                        &p.sector,
+                        p.signal_price,
+                        p.score,
+                        &p.signals.join(","),
+                        &p.buy_conditions,
+                        &p.falsify,
+                        true,
+                    )?;
+                }
+            }
+            let json = serde_json::to_string_pretty(&result)?;
+            if let Some(p) = out_path {
+                std::fs::write(&p, format!("{json}\n"))?;
+                println!("OK: tailpick {} -> {}", result.date, p.display());
+            } else {
+                println!("{json}");
+            }
+            println!(
+                "gate: {} ({}) — {} sector(s), {} pick(s)",
+                if result.gate.ok { "OPEN" } else { "CLOSED" },
+                result.gate.reason,
+                result.sectors.len(),
+                result.picks.len()
+            );
+        }
+        "tailpick-fill" => {
+            let signal_id: i64 = rest
+                .first()
+                .ok_or("tailpick-fill requires <signal_id>")?
+                .parse()?;
+            let side = need(&rest, "tailpick-fill")
+                .and_then(|_| rest.get(1).map(String::as_str).ok_or("missing side".into()))?;
+            if side != "buy" && side != "sell" {
+                return Err("side must be buy or sell".into());
+            }
+            let price: f64 = rest.get(2).ok_or("missing price")?.parse()?;
+            let shares: f64 = rest
+                .iter()
+                .find_map(|a| a.strip_prefix("--shares="))
+                .map(|s| s.parse())
+                .transpose()?
+                .unwrap_or(0.0);
+            let date = rest
+                .iter()
+                .find_map(|a| a.strip_prefix("--date="))
+                .map(str::to_string)
+                .unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%d").to_string());
+            let db = Database::open(&path)?;
+            db.ensure_schema()?;
+            let id = db.add_tailpick_fill(signal_id, side, price, shares, &date)?;
+            println!("OK: fill #{id} ({side} {price}) recorded on signal #{signal_id}");
+        }
+        "tailpick-show" => {
+            let period = rest
+                .iter()
+                .find_map(|a| a.strip_prefix("--period="))
+                .unwrap_or("all")
+                .to_string();
+            let db = Database::open(&path)?;
+            db.ensure_schema()?;
+            let signals = db.list_tailpick_signals()?;
+            let mut returns: Vec<f64> = Vec::new();
+            for s in &signals {
+                let fills = db.tailpick_fills_for(s.0)?;
+                let mut buy = None;
+                let mut sell = None;
+                for (side, price, _shares, d) in fills {
+                    if side == "buy" && buy.is_none() {
+                        buy = Some((price, d));
+                    } else if side == "sell" {
+                        sell = Some((price, d));
+                    }
+                }
+                let pnl = match (&buy, &sell) {
+                    (Some((b, _)), Some((sl, _))) if *b > 0.0 => Some((*sl / *b - 1.0) * 100.0),
+                    _ => None,
+                };
+                if let Some(v) = pnl {
+                    let include = match period.as_str() {
+                        "month" => buy.as_ref().is_some_and(|(_, d)| {
+                            d.len() >= 7
+                                && d[..7] == chrono::Local::now().format("%Y-%m").to_string()
+                        }),
+                        "year" => buy.as_ref().is_some_and(|(_, d)| {
+                            d.len() >= 4 && d[..4] == chrono::Local::now().format("%Y").to_string()
+                        }),
+                        _ => true,
+                    };
+                    if include {
+                        returns.push(v);
+                    }
+                }
+                println!(
+                    "{} {} {} {} score={} status={} pnl={}",
+                    s.1,
+                    s.2,
+                    s.3,
+                    s.4,
+                    s.6,
+                    s.11,
+                    pnl.map(|v| format!("{v:+.2}%"))
+                        .unwrap_or_else(|| "-".into())
+                );
+            }
+            let stats = stocknote_tailpick::compute_stats(&period, &returns);
+            println!(
+                "STATS period={} trades={} wins={} losses={} win_rate={:.1}% profit_factor={:.2} avg_return={:+.2}%",
+                stats.period, stats.trades, stats.wins, stats.losses,
+                stats.win_rate, stats.profit_factor, stats.avg_return
+            );
         }
         "serve" => {
             let mut port = 8765u16;

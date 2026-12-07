@@ -140,11 +140,13 @@ fn js_round(x: f64) -> f64 {
 
 pub fn analyze(st: &Stock, cfg: &Config) -> Option<Row> {
     let bars = &st.bars;
-    let closes: Vec<f64> = bars.iter().map(|b| b.c).collect();
-    let i = closes.len() - 1;
-    if i < 60 {
+    // Guard BEFORE computing `i = len - 1` — an empty bar set must not
+    // underflow on `len() - 1` in debug builds.
+    if bars.len() < 61 {
         return None;
     }
+    let closes: Vec<f64> = bars.iter().map(|b| b.c).collect();
+    let i = closes.len() - 1;
     let rsi = rsi_wilder(&closes, 14);
     let a = atr(bars, 14);
     // Guard at the entry: malformed CSV must produce no row, never a panic

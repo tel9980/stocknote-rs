@@ -49,6 +49,23 @@ stocknote signal-tags --dir /tmp/sig-cache --db /tmp/demo.db --codes=688656,3000
 stocknote signal-show ledger.json --dir /tmp/sig-cache --limit 30
 ```
 
+## 尾盘选股（tailpick · 14:30）
+
+每交易日 14:30 跑一次：大盘大跌闸门 → Top3 热点板块 → Top3 个股，信号落本地 DB，并发布 `tailpick.json` 到 signal-data；fp.1211.cc.cd 的「尾盘选股」Tab 实时展示。
+
+```bash
+# 跑分析（Gate 用腾讯实时指数，板块资金流用东财，个股打分复用 golden-gated review 引擎）
+stocknote tailpick --db /tmp/tailpick.db --out /tmp/tailpick.json --force
+# 一天内重复跑会跳过写库（--force 覆盖）；大盘大跌时只出闸门、不产生信号
+# 记录真实成交：signal_id 来自 tailpick-show 的第一列
+stocknote tailpick-fill 1 buy 23.50 --shares 100 --date 2026-12-07 --db /tmp/tailpick.db
+stocknote tailpick-fill 1 sell 24.20 --shares 100 --date 2026-12-08 --db /tmp/tailpick.db
+# 次日卖出后看盈亏；--period=month|year|all 做月末/年终统计
+stocknote tailpick-show --db /tmp/tailpick.db --period=month
+```
+
+闸门规则：主要指数任一 ≤ -2%，或全市场下跌占比 > 80% → 当日不交易。板块得分 = 涨幅×2 + 主力净流入(亿)×0.5 + 涨停数×3 + 连续性×2；个股叠加涨停基因/低吸 RSI/量比加成，评分复用被 golden gate 逐字节验证的 `review::analyze`。一键发布脚本：`scripts/tailpick-publish.sh`（跑分析 + 推 signal-data 的 `out/tailpick.json`）。
+
 ## 本地 Web 界面
 
 ```bash
@@ -75,7 +92,9 @@ stocknote serve --db /tmp/demo.db --port 8765
 
 所有 `/api/*` 在设置 token 后需带 `X-StockNote-Token` 头。
 
-## 数据库 schema（v14，9 表）
+## 数据库 schema（v14，9 表 + tailpick 2 表）
+
+`tailpick_signals`（date+code 唯一，信号/闸门/止损规则/status）与 `tailpick_fills`（signal_id→side/price/shares/date）独立追加，不影响 stock_notes 老库兼容。
 
 | 表 | 主键 | 关键字段 |
 |---|---|---|
@@ -97,6 +116,7 @@ stocknote serve --db /tmp/demo.db --port 8765
 - `web`：页面/健康/404、股票/笔记读写、复盘引擎端到端。
 - `cli`：参数解析（db_path/signal_opts/need）、未知命令报错、help 干净退出。
 - `review`：13 组 golden 行为门禁（逐字节）。
+- `tailpick`：大盘闸门（大跌/宽度/正常）、板块排序、两种 K 线形状解析、盈亏统计。
 
 ## 路线
 
@@ -105,5 +125,6 @@ stocknote serve --db /tmp/demo.db --port 8765
 - [x] 本地 Web shell（stocknote serve，std::net 零新依赖，读写 API + token）
 - [x] 健壮性 hardening（P0/P1：幂等 schema、事务、错误传播、畸形输入防 panic）
 - [x] 测试补齐（db/cli/web/quote/signal + golden gate）
+- [x] 尾盘选股 tailpick（闸门/Top3 板块/Top3 个股/手动成交/月末年终统计 + fp 展示 Tab）
 - [x] 行情 HTTP 拉取（CLI `quote` 子命令，curl 子进程 + GBK 解码 + TTL 缓存）
 - [ ] Tauri 2 桌面壳（可选；当前 Web shell 已覆盖主要浏览场景）

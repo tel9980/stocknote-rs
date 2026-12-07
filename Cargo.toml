@@ -8,6 +8,7 @@ members = [
     "crates/condition",
     "crates/import",
     "crates/signal",
+    "crates/tailpick",
     "crates/web",
     "apps/cli",
 ]

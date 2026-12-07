@@ -19,6 +19,22 @@ pub enum DbError {
 
 pub type Result<T> = std::result::Result<T, DbError>;
 
+/// tailpick: one persisted signal plus its gate/executive fields.
+pub type TailpickSignal = (
+    i64,
+    String,
+    String,
+    String,
+    String,
+    f64,
+    i64,
+    String,
+    String,
+    String,
+    bool,
+    String,
+);
+
 pub const SCHEMA_VERSION: i32 = 14;
 
 fn s(row: &Row, i: usize) -> rusqlite::Result<String> {
@@ -569,6 +585,98 @@ impl Database {
         }
         Ok(out)
     }
+    /// (target - current) / current — exact Dart `_calcPoint` semantics.
+    /// tailpick: insert a signal for a trade date. Idempotent by (date, code):
+    /// re-running the 14:30 job the same day refreshes the existing row.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_tailpick_signal(
+        &self,
+        date: &str,
+        code: &str,
+        name: &str,
+        sector: &str,
+        signal_price: f64,
+        score: i64,
+        signals: &str,
+        buy_conditions: &str,
+        falsify: &str,
+        gate_ok: bool,
+    ) -> Result<i64> {
+        self.conn.execute(
+        "INSERT INTO tailpick_signals(date,code,name,sector,signal_price,score,signals,buy_conditions,falsify,gate_ok,status)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'signal')
+         ON CONFLICT(date,code) DO UPDATE SET
+           name=excluded.name, sector=excluded.sector, signal_price=excluded.signal_price,
+           score=excluded.score, signals=excluded.signals,
+           buy_conditions=excluded.buy_conditions, falsify=excluded.falsify, gate_ok=excluded.gate_ok",
+        params![date, code, name, sector, signal_price, score, signals, buy_conditions, falsify, gate_ok as i64],
+    )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// tailpick: record a manual fill (buy/sell) against a signal.
+    pub fn add_tailpick_fill(
+        &self,
+        signal_id: i64,
+        side: &str,
+        price: f64,
+        shares: f64,
+        trade_date: &str,
+    ) -> Result<i64> {
+        self.conn.execute(
+        "INSERT INTO tailpick_fills(signal_id,side,price,shares,trade_date) VALUES(?1,?2,?3,?4,?5)",
+        params![signal_id, side, price, shares, trade_date],
+    )?;
+        let status = if side == "sell" { "closed" } else { "filled" };
+        self.conn.execute(
+            "UPDATE tailpick_signals SET status=?1 WHERE id=?2",
+            params![status, signal_id],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// tailpick: latest fills per signal, used by the JSON renderer and stats.
+    pub fn tailpick_fills_for(&self, signal_id: i64) -> Result<Vec<(String, f64, f64, String)>> {
+        let mut st = self.conn.prepare(
+        "SELECT side,price,shares,trade_date FROM tailpick_fills WHERE signal_id=?1 ORDER BY id",
+    )?;
+        let rows = st.query_map(params![signal_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, f64>(1)?,
+                r.get::<_, f64>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    /// tailpick: load every signal with its fills, newest first.
+    pub fn list_tailpick_signals(&self) -> Result<Vec<TailpickSignal>> {
+        let mut st = self.conn.prepare(
+        "SELECT id,date,code,name,sector,signal_price,score,signals,buy_conditions,falsify,gate_ok,status
+         FROM tailpick_signals ORDER BY date DESC, id DESC",
+    )?;
+        let rows = st.query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+                r.get(9)?,
+                r.get::<_, i64>(10)? != 0,
+                r.get(11)?,
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
 }
 
 /// Drift DateTime = INTEGER milliseconds since epoch. Return the number as a
@@ -577,7 +685,6 @@ fn now_str() -> String {
     chrono::Utc::now().timestamp_millis().to_string()
 }
 
-/// (target - current) / current — exact Dart `_calcPoint` semantics.
 pub fn calc_point(target: Option<&str>, current: Option<&str>) -> Option<f64> {
     let t = target?.trim().parse::<f64>().ok()?;
     let c = current?.trim().parse::<f64>().ok()?;
@@ -762,6 +869,23 @@ CREATE TABLE IF NOT EXISTS note_assets (
  note_id INTEGER NOT NULL REFERENCES note_items(id),
  name TEXT NOT NULL, buy_amount TEXT, sell_amount TEXT, close_date INTEGER
 );
+-- tailpick (尾盘选股) — independent of Drift v14 shape, additive only.
+CREATE TABLE IF NOT EXISTS tailpick_signals (
+ id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+ date TEXT NOT NULL, code TEXT NOT NULL, name TEXT NOT NULL,
+ sector TEXT NOT NULL, signal_price REAL NOT NULL, score INTEGER NOT NULL,
+ signals TEXT NOT NULL, buy_conditions TEXT NOT NULL, falsify TEXT NOT NULL,
+ gate_ok INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'signal',
+ UNIQUE(date, code)
+);
+CREATE TABLE IF NOT EXISTS tailpick_fills (
+ id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+ signal_id INTEGER NOT NULL REFERENCES tailpick_signals(id),
+ side TEXT NOT NULL, price REAL NOT NULL, shares REAL NOT NULL DEFAULT 0,
+ trade_date TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tailpick_signals_date ON tailpick_signals(date);
+CREATE INDEX IF NOT EXISTS idx_tailpick_fills_signal ON tailpick_fills(signal_id);
 CREATE INDEX IF NOT EXISTS idx_stock_items_code ON stock_items(code);
 CREATE INDEX IF NOT EXISTS idx_stock_trades_stock_id ON stock_trades(stock_id);
 CREATE INDEX IF NOT EXISTS idx_note_assets_note_id ON note_assets(note_id);
