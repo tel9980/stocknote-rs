@@ -120,7 +120,7 @@
 // ── raw WASM ABI wrapper ──
 let wasm = null;
 async function init() {
-  const bytes = await fetch('review_engine.wasm').then(r => r.arrayBuffer());
+  const bytes = await (await fetchWithTimeout('review_engine.wasm',15000)).arrayBuffer();
   const { instance } = await WebAssembly.instantiate(bytes, {});
   wasm = instance.exports;
   document.getElementById('status').textContent = `就绪（WASM ${bytes.byteLength} 字节）`;
@@ -163,7 +163,7 @@ async function loadLedger() {
   const st = document.getElementById('load-status');
   st.textContent = '正在读取台账…';
   try {
-    const led = await (await fetch(SIG+'ledger.json')).json();
+    const led = await fetchJson(SIG+'ledger.json');
     const entries = led.entries || [];
     if (!entries.length) throw new Error('台账为空');
     st.textContent = `台账 ${entries.length} 只，正在取日线…`;
@@ -172,7 +172,7 @@ async function loadLedger() {
     for (const e of entries) {
       const code = String(e.code||'').slice(-6);
       try {
-        const k = await (await fetch(SIG+'kline/'+code+'.json')).json();
+        const k = await fetchJson(SIG+'kline/'+code+'.json');
         for (const b of (k.bars||[])) {
           // bars: [date, open, high, low, close, volume]
           lines.push([b[0], code, e.name||code, b[1], b[2], b[3], b[4], b[5]].join(','));
@@ -385,17 +385,28 @@ function tpReset(msg){
   document.getElementById('tp-data').style.display='none';
   document.getElementById('tp-due').textContent='';
 }
+// A bare fetch() has no timeout: a blocked or black-holed host never rejects,
+// so `await` hangs forever and the panel sticks on "加载中…". Always race it
+// against an abort timer.
+async function fetchWithTimeout(url,ms=6000){
+  const ctl=new AbortController();
+  const timer=setTimeout(()=>ctl.abort(),ms);
+  try{ return await fetch(url,{signal:ctl.signal}); }
+  finally{ clearTimeout(timer); }
+}
+async function fetchJson(url,ms=6000){
+  const r=await fetchWithTimeout(url+(url.includes('?')?'&':'?')+'t='+Date.now(),ms);
+  if(!r.ok) throw new Error('HTTP '+r.status);
+  return r.json();
+}
 async function loadTailpick(){
   const st=document.getElementById('tp-status'); st.textContent='加载中…';
   // The ag.1211.cc.cd mirror syncs with a lag, so ask both and keep whichever
   // is newer instead of trusting source order.
   let d=null,err=null;
   const got=await Promise.all(TP_URLS.map(async url=>{
-    try{
-      const r=await fetch(url+(url.includes('?')?'&':'?')+'t='+Date.now());
-      if(!r.ok) throw new Error('HTTP '+r.status);
-      return await r.json();
-    }catch(e){ err=e; return null; }
+    try{ return await fetchJson(url); }
+    catch(e){ err=e; return null; }
   }));
   for(const x of got){
     if(!x) continue;

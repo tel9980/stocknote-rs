@@ -105,6 +105,15 @@ check(
     derived.report.split('\n')[0]
   );
 
+  // A fetch with no abort timer hangs forever on a blocked host — that is how
+  // the tail-pick panel got stuck on "加载中…".
+  check('page guards fetch with an abort timer', /AbortController/.test(html));
+  check('abort timer is actually wired', /setTimeout\(\(\)=>ctl\.abort\(\)/.test(html));
+  // Only the helper itself may call fetch(), and it must pass the signal.
+  const bare = html.match(/await fetch\(/g) || [];
+  check('only the timeout helper calls fetch()', bare.length <= 1);
+  check('helper passes the abort signal', /await fetch\(url,\{signal:ctl\.signal\}\)/.test(html));
+
   console.log(failed ? `\n❌ page smoke FAILED (${failed})` : '\n✅ page smoke PASSED');
   process.exit(failed ? 1 : 0);
 })();
