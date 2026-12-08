@@ -533,7 +533,13 @@ pub fn round_floats(v: &mut serde_json::Value, places: u32) {
             }
             let Some(f) = n.as_f64() else { return };
             let p = 10f64.powi(places as i32);
-            if let Some(rounded) = serde_json::Number::from_f64((f * p).round() / p) {
+            let mut r = (f * p).round() / p;
+            // -0.0 survives rounding (a profit factor of 0 computed as 0/x with
+            // a signed zero) and then ships as `-0.0`, which reads like a bug.
+            if r == 0.0 {
+                r = 0.0;
+            }
+            if let Some(rounded) = serde_json::Number::from_f64(r) {
                 *n = rounded;
             }
         }
@@ -1796,6 +1802,19 @@ mod tests {
     use crate::kline::{
         cache_payload, in_trading_window, last_weekday_on_or_before, parse_cache_payload,
     };
+
+    #[test]
+    fn round_floats_keeps_ints_and_kills_negative_zero() {
+        let mut v = serde_json::json!({"score": 85, "pf": -0.0001, "px": 15.7595999});
+        round_floats(&mut v, 2);
+        assert_eq!(
+            v["score"],
+            serde_json::json!(85),
+            "integer must stay integer"
+        );
+        assert_eq!(v["pf"], serde_json::json!(0.0), "-0.0 must ship as 0.0");
+        assert_eq!(v["px"], serde_json::json!(15.76));
+    }
 
     #[test]
     fn gate_blocks_big_drop() {

@@ -540,6 +540,19 @@ fn run_with_args(args: Vec<String>) -> R {
                     )?;
                 }
             }
+            // The ids read above are yesterday's: today's rows only exist after
+            // the insert just done. Without this second pass every pick ships
+            // with `signal_id: null`, the page prints "-" in 编号, and the
+            // documented `tailpick-fill <编号>` workflow has no number to use.
+            if result.gate.ok {
+                let saved = db.list_tailpick_signals()?;
+                for p in &mut result.picks {
+                    p.signal_id = saved
+                        .iter()
+                        .find(|r| r.1 == result.date && r.2 == p.code)
+                        .map(|r| r.0);
+                }
+            }
             // Round once, at the boundary: `85.2310272` and `15.7599999999999998`
             // otherwise force every consumer (page, blacklist, third parties) to
             // re-round, and they will not all pick the same precision.
