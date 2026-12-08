@@ -1,7 +1,7 @@
 use crate::{
     bars_are_usable_vs, compute_stats, fetch_index_bars, fetch_stock_bars,
-    fetch_stock_bars_adjusted, is_tradable, last_bar_on_or_before, net_return_pct, Adjust,
-    ClosedTrade, Stats, MARKET_PROBE_SYMBOL,
+    fetch_stock_bars_adjusted, hold_days_for_signal_str, is_tradable, last_bar_on_or_before,
+    net_return_pct, Adjust, ClosedTrade, Stats, MARKET_PROBE_SYMBOL,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -168,15 +168,40 @@ pub fn price_limit_pct(code: &str) -> f64 {
     }
 }
 
-/// Next-day truth for every signal that has none yet.
-///
-/// The strategy is "buy at 14:30, sell the next session", so the only honest
-/// score is what the next bar actually did. Manual fills answer a different
-/// question (what *you* did), and an unfilled signal would otherwise vanish
-/// from the stats — which is how a losing strategy can look like it has no
-/// record at all.
+/// Which exit a settle row records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExitRule {
+    /// Sell on the N-th session after the signal (N from the strategy: s4 = 5,
+    /// everything else = 10), or at the stop if it is touched first. This is the
+    /// rule the page publishes, so this is what the scoreboard must measure.
+    HoldDays,
+    /// Sell on the first session after the signal. Kept because it is the only
+    /// rule with history behind it (2026-12-07 measured it as the worst holding
+    /// period for every family) and a comparison needs both sides.
+    NextDay,
+}
+
+impl ExitRule {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ExitRule::HoldDays => stocknote_db::SETTLE_RULE_HOLD,
+            ExitRule::NextDay => stocknote_db::SETTLE_RULE_NEXT_DAY,
+        }
+    }
+}
+
+/// Truth for every signal that has no result yet, scored under the published
+/// exit rule.
 pub fn settle_signals(db: &stocknote_db::Database) -> Result<usize, String> {
-    settle_with(db, fetch_stock_bars)
+    settle_with_rule(db, fetch_stock_bars, ExitRule::HoldDays)
+}
+
+/// Settle under an explicit rule (used by `tailpick-settle --rule=`).
+pub fn settle_signals_with_rule(
+    db: &stocknote_db::Database,
+    rule: ExitRule,
+) -> Result<usize, String> {
+    settle_with_rule(db, fetch_stock_bars, rule)
 }
 
 /// Same as [`settle_signals`] but with an injectable bar source, so the
@@ -185,32 +210,105 @@ pub fn settle_with<F>(db: &stocknote_db::Database, bars_of: F) -> Result<usize, 
 where
     F: Fn(&str) -> Option<Vec<stocknote_review::Bar>>,
 {
+    settle_with_rule(db, bars_of, ExitRule::HoldDays)
+}
+
+/// Score every unsettled signal under `rule`.
+///
+/// A signal only gets a row once its exit is knowable: under [`ExitRule::HoldDays`]
+/// that means N sessions of history exist (or the stop was hit, which ends the
+/// trade early). Leaving it unsettled is the honest state — inventing a close
+/// from a partial window would make a young signal look like a finished one.
+pub fn settle_with_rule<F>(
+    db: &stocknote_db::Database,
+    bars_of: F,
+    rule: ExitRule,
+) -> Result<usize, String>
+where
+    F: Fn(&str) -> Option<Vec<stocknote_review::Bar>>,
+{
     let pending = db.tailpick_unsettled().map_err(|e| e.to_string())?;
     if pending.is_empty() {
         return Ok(0);
     }
-    let mut by_code: HashMap<String, Vec<(i64, String, f64)>> = HashMap::new();
-    for (id, date, code, price) in pending {
-        by_code.entry(code).or_default().push((id, date, price));
+    // Group by code: one kline fetch per stock, not one per signal.
+    let mut by_code: HashMap<String, Vec<stocknote_db::UnsettledSignal>> = HashMap::new();
+    for sig in pending {
+        by_code.entry(sig.code.clone()).or_default().push(sig);
     }
     let mut done = 0usize;
     for (code, items) in by_code {
         let Some(bars) = bars_of(&code) else {
             continue;
         };
-        for (id, date, price) in items {
-            // First bar strictly after the signal date = the session we exit in.
-            let Some(exit) = bars.iter().find(|b| b.d.as_str() > date.as_str()) else {
-                continue; // signal is today; nothing to settle yet
-            };
+        for sig in items {
+            let stocknote_db::UnsettledSignal {
+                id,
+                date,
+                price,
+                signals,
+                stop_loss,
+                ..
+            } = sig;
             if price <= 0.0 {
                 continue;
             }
+            // Bars strictly after the signal date: the signal is placed at 14:30,
+            // so the session it is filled in has already produced its close.
+            let after: Vec<&stocknote_review::Bar> = bars
+                .iter()
+                .filter(|b| b.d.as_str() > date.as_str())
+                .collect();
+            let Some(first) = after.first() else {
+                continue; // signal is today; nothing to settle yet
+            };
+            let hold = hold_days_for_signal_str(&signals) as usize;
+            let (exit_price, exit_date) = match rule {
+                ExitRule::NextDay => (first.c, first.d.clone()),
+                ExitRule::HoldDays => {
+                    // The stop ends the trade whenever it is touched, so scan the
+                    // whole window we already have — not just the N-th bar.
+                    let stop_hit = if stop_loss > 0.0 {
+                        after
+                            .iter()
+                            .find(|b| b.l <= stop_loss)
+                            .map(|b| (stop_loss, b.d.clone()))
+                    } else {
+                        None
+                    };
+                    match stop_hit {
+                        Some(hit) => hit,
+                        None if after.len() >= hold => {
+                            let last = after[hold - 1];
+                            (last.c, last.d.clone())
+                        }
+                        None => continue, // hold window not finished yet
+                    }
+                }
+            };
             // Same cost model as the backtest, otherwise the scoreboard would
             // flatter itself against the very thing it is meant to verify.
-            let pnl = net_return_pct(price, exit.c);
-            db.insert_tailpick_settle(id, &exit.d, exit.o, exit.h, exit.l, exit.c, pnl)
-                .map_err(|e| e.to_string())?;
+            let pnl = net_return_pct(price, exit_price);
+            let bar = after
+                .iter()
+                .find(|b| b.d == exit_date)
+                .expect("exit bar comes from the window we just scanned");
+            // `close` is the price the trade actually closed at — the bar's
+            // close for a hold exit, the stop level for a stop exit. Recording
+            // the bar's close on a stop would make `close` disagree with
+            // `pnl_pct`, and whoever recomputes from the columns gets a
+            // different answer than the scoreboard.
+            db.insert_tailpick_settle(
+                id,
+                &exit_date,
+                bar.o,
+                bar.h,
+                bar.l,
+                exit_price,
+                pnl,
+                rule.as_str(),
+            )
+            .map_err(|e| e.to_string())?;
             done += 1;
         }
     }

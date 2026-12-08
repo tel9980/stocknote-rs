@@ -492,8 +492,21 @@ fn run_with_args(args: Vec<String>) -> R {
                 }
             }
             let open_notional = db.tailpick_open_notional().unwrap_or(0.0);
+            // Auto-settled results: the scoreboard that does not depend on
+            // anyone remembering to record a fill.
+            let settles: Vec<(f64, String)> = db
+                .list_tailpick_settles()?
+                .into_iter()
+                .map(|r| (r.pnl_pct, r.settle_date))
+                .collect();
             let mut result = stocknote_tailpick::run_analysis_on(
-                Some((ids, trades, pending, open_notional)),
+                Some(stocknote_tailpick::AnalysisExtras {
+                    ids,
+                    trades,
+                    pending,
+                    open_notional,
+                    settles,
+                }),
                 &run_date,
             );
             // 底部放量回踩 needs the whole market's finished bars, which only the
@@ -527,7 +540,12 @@ fn run_with_args(args: Vec<String>) -> R {
                     )?;
                 }
             }
-            let json = serde_json::to_string_pretty(&result)?;
+            // Round once, at the boundary: `85.2310272` and `15.7599999999999998`
+            // otherwise force every consumer (page, blacklist, third parties) to
+            // re-round, and they will not all pick the same precision.
+            let mut value = serde_json::to_value(&result)?;
+            stocknote_tailpick::round_floats(&mut value, 2);
+            let json = serde_json::to_string_pretty(&value)?;
             if let Some(p) = out_path {
                 std::fs::write(&p, format!("{json}\n"))?;
                 println!("OK: tailpick {} -> {}", result.date, p.display());
@@ -1396,7 +1414,7 @@ fn run_with_args(args: Vec<String>) -> R {
             let settles: std::collections::HashMap<i64, (String, f64)> = db
                 .list_tailpick_settles()?
                 .into_iter()
-                .map(|r| (r.0, (r.3, r.5)))
+                .map(|r| (r.signal_id, (r.settle_date, r.pnl_pct)))
                 .collect();
             let mut trades: Vec<stocknote_tailpick::ClosedTrade> = Vec::new();
             let mut pending: Vec<(i64, String, String, f64, String)> = Vec::new();
@@ -1530,29 +1548,49 @@ fn run_with_args(args: Vec<String>) -> R {
             }
         }
         "tailpick-settle" => {
-            // P0-3: the honest scoreboard. Every published signal gets its
-            // next-day bar written back automatically, so the win rate stops
-            // depending on whether the user remembered to type a fill.
+            // The honest scoreboard. Every published signal gets its exit bar
+            // written back automatically, so the win rate stops depending on
+            // whether the user remembered to type a fill.
+            //
+            // The exit is the rule the page publishes — sell on the N-th session
+            // (s4 = 5, others = 10), stop first — not the next session. Scoring
+            // next-day here while the page says "hold 10 days" would measure a
+            // strategy nobody trades.
             let db = Database::open(&path)?;
             db.ensure_schema()?;
-            let n = stocknote_tailpick::settle_signals(&db)?;
-            println!("settled {n} signal(s)");
+            let rule = if flag_value(&rest, "--rule")
+                .map(|v| v.to_string())
+                .as_deref()
+                == Some("next-day")
+            {
+                stocknote_tailpick::ExitRule::NextDay
+            } else {
+                stocknote_tailpick::ExitRule::HoldDays
+            };
+            if rest.iter().any(|a| a == "--rebuild") {
+                // Re-scoring under a new rule must not mix with the old rows.
+                let cleared = db.clear_tailpick_settles()?;
+                println!("cleared {cleared} previous settle row(s)");
+            }
+            let n = stocknote_tailpick::settle_signals_with_rule(&db, rule)?;
+            println!("settled {n} signal(s) rule={}", rule.as_str());
             let rows = db.list_tailpick_settles()?;
             if !rows.is_empty() {
                 let mut wins = 0usize;
                 let mut sum = 0.0f64;
                 for r in &rows {
-                    if r.5 > 0.0 {
+                    if r.pnl_pct > 0.0 {
                         wins += 1;
                     }
-                    sum += r.5;
+                    sum += r.pnl_pct;
                 }
                 println!(
-                    "AUTO-STATS settled={} wins={} win_rate={:.1}% avg_return={:+.2}%",
+                    "AUTO-STATS settled={} wins={} win_rate={:.1}% avg_return={:+.2}% rule={}",
                     rows.len(),
                     wins,
                     wins as f64 / rows.len() as f64 * 100.0,
-                    sum / rows.len() as f64
+                    sum / rows.len() as f64,
+                    rows.first().map(|r| r.rule.as_str()).unwrap_or("none")
                 );
             }
         }
@@ -1578,9 +1616,20 @@ fn run_with_args(args: Vec<String>) -> R {
                             .unwrap_or_else(|| "stocknotes".into())
                     ))
                 });
-            db.backup_to(&out)?;
-            let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
-            println!("OK: backup -> {} ({size} bytes)", out.display());
+            if rest.iter().any(|a| a == "--lite") {
+                // Only the tailpick tables: a few KB instead of the whole
+                // 195 MB warehouse, 99% of which is rebuildable daily bars.
+                let rows = db.backup_tailpick_to(&out)?;
+                let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+                println!(
+                    "OK: backup(lite) -> {} ({size} bytes, {rows} rows)",
+                    out.display()
+                );
+            } else {
+                db.backup_to(&out)?;
+                let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+                println!("OK: backup -> {} ({size} bytes)", out.display());
+            }
         }
         "tdx-sync" => {
             // One ZIP per trading day carries the whole market's daily bars, which

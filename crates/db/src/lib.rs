@@ -21,9 +21,39 @@ pub enum DbError {
 
 pub type Result<T> = std::result::Result<T, DbError>;
 
-/// tailpick: one persisted signal plus its gate/executive fields.
-/// (signal_id, code, name, signal_date, close, pnl_pct) — one auto-recorded next-day result.
-pub type TailpickSettle = (i64, String, String, String, f64, f64);
+/// One auto-recorded result. `rule` names the exit rule that produced it: `hold`
+/// (sell on the N-th session — the rule the picker publishes) or `next_day` (the
+/// legacy settle that measured a holding period the project later rejected).
+/// A named struct, not a tuple: an 8-field tuple where `.3` is the signal date
+/// and `.4` the exit date is a bug waiting to happen.
+/// A published signal that has no result yet. `signals` is the raw s1/s2/s3/s4
+/// string — the settle rule needs it to know how long the picker told you to
+/// hold, and `stop_loss` ends the trade early if it is touched.
+#[derive(Clone, Debug)]
+pub struct UnsettledSignal {
+    pub id: i64,
+    pub date: String,
+    pub code: String,
+    pub price: f64,
+    pub signals: String,
+    pub stop_loss: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct TailpickSettle {
+    pub signal_id: i64,
+    pub code: String,
+    pub name: String,
+    pub signal_date: String,
+    pub settle_date: String,
+    pub close: f64,
+    pub pnl_pct: f64,
+    pub rule: String,
+}
+
+/// Exit rules a settle row can carry.
+pub const SETTLE_RULE_HOLD: &str = "hold";
+pub const SETTLE_RULE_NEXT_DAY: &str = "next_day";
 
 pub type TailpickSignal = (
     i64,
@@ -153,6 +183,48 @@ impl Database {
         Ok(())
     }
 
+    /// Copy only the tailpick tables (signals / fills / settles).
+    ///
+    /// The full file is ~195 MB and 99% of it is `daily_bars`, which the
+    /// post-close packages can rebuild from scratch. The three tailpick tables
+    /// are the only thing that exists nowhere else, and they are a few KB — so
+    /// the daily snapshot should cost a few KB, not a fifth of a gigabyte.
+    pub fn backup_tailpick_to(&self, dest: &std::path::Path) -> Result<usize> {
+        if dest.exists() {
+            std::fs::remove_file(dest)?;
+        }
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        self.conn.execute(
+            "ATTACH DATABASE ?1 AS lite",
+            [dest.to_string_lossy().to_string()],
+        )?;
+        let copy = (|| -> Result<usize> {
+            self.conn.execute_batch(LITE_SCHEMA_SQL)?;
+            let mut n = 0usize;
+            for t in ["tailpick_signals", "tailpick_fills"] {
+                n += self
+                    .conn
+                    .execute(&format!("INSERT INTO lite.{t} SELECT * FROM main.{t}"), [])?;
+            }
+            // The settles copy names its columns: `rule` is nullable in a
+            // migrated database and NOT NULL in a fresh one, so the copy has to
+            // resolve the NULL rather than assume the two agree.
+            n += self.conn.execute(
+                "INSERT INTO lite.tailpick_settles
+                 SELECT signal_id,settle_date,open,high,low,close,pnl_pct,computed_at,
+                        COALESCE(rule,?1)
+                 FROM main.tailpick_settles",
+                params![SETTLE_RULE_NEXT_DAY],
+            )?;
+            Ok(n)
+        })();
+        // Detach even on failure: a stuck attachment would poison the next call.
+        let _ = self.conn.execute("DETACH DATABASE lite", []);
+        copy
+    }
+
     pub fn ensure_schema(&self) -> Result<()> {
         // SCHEMA_SQL is entirely IF NOT EXISTS / CREATE INDEX IF NOT EXISTS, so it
         // is safe — and necessary — to run on every open: a stocknotes_*.db created
@@ -172,6 +244,18 @@ impl Database {
         // P1-6: tailpick risk fields (additive, idempotent)
         self.ensure_column("tailpick_signals", "stop_loss", "REAL")?;
         self.ensure_column("tailpick_signals", "suggested_shares", "INTEGER")?;
+        // The settle table used to record only the next session's bar. The exit
+        // rule has since become "hold N sessions", so every row now carries the
+        // rule that produced it — otherwise a rebuild would silently mix two
+        // different strategies into one win rate.
+        self.ensure_column("tailpick_settles", "rule", "TEXT")?;
+        // ALTER cannot add NOT NULL without a default, so rows that predate the
+        // column are NULL. Name them for what they are: the legacy next-session
+        // settle, so a rebuild never counts them as the hold rule.
+        self.conn.execute(
+            "UPDATE tailpick_settles SET rule=?1 WHERE rule IS NULL",
+            params![SETTLE_RULE_NEXT_DAY],
+        )?;
         Ok(())
     }
 
@@ -764,20 +848,36 @@ impl Database {
         Ok(total.unwrap_or(0.0))
     }
 
-    /// tailpick: load every signal with its fills, newest first.
-    /// Signals that have no next-day result yet: (id, signal_date, code, price).
-    pub fn tailpick_unsettled(&self) -> Result<Vec<(i64, String, String, f64)>> {
+    /// Signals that have no result yet, oldest first.
+    pub fn tailpick_unsettled(&self) -> Result<Vec<UnsettledSignal>> {
         let mut st = self.conn.prepare(
-            "SELECT s.id,s.date,s.code,s.signal_price FROM tailpick_signals s
+            "SELECT s.id,s.date,s.code,s.signal_price,s.signals,COALESCE(s.stop_loss,0)
+             FROM tailpick_signals s
              LEFT JOIN tailpick_settles t ON t.signal_id=s.id
              WHERE t.signal_id IS NULL ORDER BY s.date, s.id",
         )?;
-        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        let rows = st.query_map([], |r| {
+            Ok(UnsettledSignal {
+                id: r.get(0)?,
+                date: r.get(1)?,
+                code: r.get(2)?,
+                price: r.get(3)?,
+                signals: r.get(4)?,
+                stop_loss: r.get(5)?,
+            })
+        })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(Into::into)
     }
 
-    /// Record the first bar after the signal date. Idempotent per signal.
+    /// Drop every recorded result. Only used by an explicit `--rebuild`, which
+    /// re-scores history under one exit rule instead of mixing two.
+    pub fn clear_tailpick_settles(&self) -> Result<usize> {
+        let n = self.conn.execute("DELETE FROM tailpick_settles", [])?;
+        Ok(n)
+    }
+
+    /// Record the exit bar for a signal. Idempotent per signal.
     #[allow(clippy::too_many_arguments)]
     pub fn insert_tailpick_settle(
         &self,
@@ -788,35 +888,49 @@ impl Database {
         low: f64,
         close: f64,
         pnl_pct: f64,
+        rule: &str,
     ) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO tailpick_settles(signal_id,settle_date,open,high,low,close,pnl_pct,computed_at)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+            "INSERT INTO tailpick_settles(signal_id,settle_date,open,high,low,close,pnl_pct,computed_at,rule)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
              ON CONFLICT(signal_id) DO UPDATE SET
                settle_date=excluded.settle_date, open=excluded.open, high=excluded.high,
                low=excluded.low, close=excluded.close, pnl_pct=excluded.pnl_pct,
-               computed_at=excluded.computed_at",
-            params![signal_id, settle_date, open, high, low, close, pnl_pct, now_str()],
+               computed_at=excluded.computed_at, rule=excluded.rule",
+            params![
+                signal_id,
+                settle_date,
+                open,
+                high,
+                low,
+                close,
+                pnl_pct,
+                now_str(),
+                rule
+            ],
         )?;
         Ok(())
     }
 
-    /// All settled signals: (signal_id, code, name, signal_date, close, pnl_pct).
+    /// All settled signals: (signal_id, code, name, signal_date, close, pnl_pct, rule).
     pub fn list_tailpick_settles(&self) -> Result<Vec<TailpickSettle>> {
         let mut st = self.conn.prepare(
-            "SELECT t.signal_id,s.code,s.name,s.date,t.close,t.pnl_pct
+            "SELECT t.signal_id,s.code,s.name,s.date,t.settle_date,t.close,t.pnl_pct,
+                    COALESCE(t.rule,'next_day')
              FROM tailpick_settles t JOIN tailpick_signals s ON s.id=t.signal_id
              ORDER BY t.settle_date DESC",
         )?;
         let rows = st.query_map([], |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
-            ))
+            Ok(TailpickSettle {
+                signal_id: r.get(0)?,
+                code: r.get(1)?,
+                name: r.get(2)?,
+                signal_date: r.get(3)?,
+                settle_date: r.get(4)?,
+                close: r.get(5)?,
+                pnl_pct: r.get(6)?,
+                rule: r.get(7)?,
+            })
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(Into::into)
@@ -1216,7 +1330,7 @@ CREATE TABLE IF NOT EXISTS tailpick_settles (
  signal_id INTEGER PRIMARY KEY NOT NULL REFERENCES tailpick_signals(id),
  settle_date TEXT NOT NULL, open REAL NOT NULL, high REAL NOT NULL,
  low REAL NOT NULL, close REAL NOT NULL, pnl_pct REAL NOT NULL,
- computed_at TEXT NOT NULL
+ computed_at TEXT NOT NULL, rule TEXT NOT NULL DEFAULT 'next_day'
 );
 CREATE INDEX IF NOT EXISTS idx_tailpick_signals_date ON tailpick_signals(date);
 CREATE INDEX IF NOT EXISTS idx_tailpick_fills_signal ON tailpick_fills(signal_id);
@@ -1244,6 +1358,34 @@ CREATE TABLE IF NOT EXISTS fund_flow (
   main_net REAL NOT NULL,
   turnover REAL,
   PRIMARY KEY (code, date)
+);
+"#;
+
+/// The three tables that cannot be rebuilt from public data, in the exact column
+/// order the main schema uses (so `INSERT INTO lite.X SELECT * FROM main.X` is a
+/// straight copy). Kept separate from [`SCHEMA_SQL`] because it is created inside
+/// an ATTACHed database, where the `lite.` prefix is mandatory.
+const LITE_SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS lite.tailpick_signals (
+ id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+ date TEXT NOT NULL, code TEXT NOT NULL, name TEXT NOT NULL,
+ sector TEXT NOT NULL, signal_price REAL NOT NULL, score INTEGER NOT NULL,
+ signals TEXT NOT NULL, buy_conditions TEXT NOT NULL, falsify TEXT NOT NULL,
+ gate_ok INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'signal',
+ stop_loss REAL NOT NULL DEFAULT 0, suggested_shares INTEGER NOT NULL DEFAULT 0,
+ UNIQUE(date, code)
+);
+CREATE TABLE IF NOT EXISTS lite.tailpick_fills (
+ id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+ signal_id INTEGER NOT NULL REFERENCES tailpick_signals(id),
+ side TEXT NOT NULL, price REAL NOT NULL, shares REAL NOT NULL DEFAULT 0,
+ trade_date TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS lite.tailpick_settles (
+ signal_id INTEGER PRIMARY KEY NOT NULL,
+ settle_date TEXT NOT NULL, open REAL NOT NULL, high REAL NOT NULL,
+ low REAL NOT NULL, close REAL NOT NULL, pnl_pct REAL NOT NULL,
+ computed_at TEXT NOT NULL, rule TEXT NOT NULL DEFAULT 'next_day'
 );
 "#;
 
@@ -1390,6 +1532,62 @@ mod tests {
         let copy = Database::open(&dst).unwrap();
         let notes = copy.list_notes(false).unwrap();
         assert_eq!(notes.len(), 1, "{notes:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lite_backup_carries_only_the_tailpick_tables() {
+        let dir = std::env::temp_dir().join(format!("sn-lite-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.db");
+        let dst = dir.join("lite.db");
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&dst);
+        let db = Database::open(&src).unwrap();
+        db.ensure_schema().unwrap();
+        db.upsert_tailpick_signal(
+            "2026-12-01",
+            "000001",
+            "甲",
+            "行业",
+            10.0,
+            80,
+            "s1",
+            "c",
+            "f",
+            true,
+            9.0,
+            100,
+        )
+        .unwrap();
+        let id = db.list_tailpick_signals().unwrap()[0].0;
+        db.insert_tailpick_settle(
+            id,
+            "2026-12-11",
+            10.0,
+            11.0,
+            9.9,
+            11.0,
+            9.5,
+            SETTLE_RULE_HOLD,
+        )
+        .unwrap();
+        let rows = db.backup_tailpick_to(&dst).unwrap();
+        assert_eq!(rows, 2, "one signal + one settle");
+        assert!(dst.exists());
+        // The copy must be a working database, not just bytes.
+        let mut copy = Database::open(&dst).unwrap();
+        copy.ensure_schema().unwrap();
+        let settles = copy.list_tailpick_settles().unwrap();
+        assert_eq!(settles.len(), 1);
+        assert_eq!(settles[0].rule, SETTLE_RULE_HOLD);
+        assert_eq!(settles[0].settle_date, "2026-12-11");
+        // A full-warehouse table must NOT be in the lite copy.
+        let bars: i64 = copy
+            .connection()
+            .query_row("SELECT count(*) FROM daily_bars", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(bars, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

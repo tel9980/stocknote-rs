@@ -27,6 +27,11 @@ pub use tags::*;
 pub struct IndexItem {
     pub name: String,
     pub chg: f64,
+    /// Last price of the index. `None` when the feed only reported the move
+    /// (the signal-data snapshot does). The page shows the level only when it
+    /// is real, rather than printing a zero.
+    #[serde(default)]
+    pub last: Option<f64>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Gate {
@@ -151,6 +156,7 @@ pub fn market_gate(
             .map(|(name, chg)| IndexItem {
                 name: name.clone(),
                 chg: *chg,
+                last: None,
             })
             .collect(),
         up,
@@ -468,10 +474,24 @@ pub fn hold_days_for_signal_str(sig: &str) -> u32 {
     }
 }
 
-/// One closed round-trip read from the DB — used for fee-adjusted stats.
-/// DB-injected extras: (today's signal ids by code, closed trades, pending
-/// sells, notional still held from earlier days).
-pub type AnalysisExtras = (Vec<(i64, String)>, Vec<ClosedTrade>, Vec<PendingSell>, f64);
+/// Everything the CLI reads out of the DB and hands to the analysis.
+///
+/// A struct rather than a tuple because it keeps growing, and `e.3` tells a
+/// reader nothing about which number it is.
+#[derive(Clone, Debug, Default)]
+pub struct AnalysisExtras {
+    /// (signal_id, code) for today's persisted signals.
+    pub ids: Vec<(i64, String)>,
+    /// Closed round-trips, for the fee-adjusted live stats.
+    pub trades: Vec<ClosedTrade>,
+    /// Signals bought but not sold yet (the 15:10 reminder).
+    pub pending: Vec<PendingSell>,
+    /// Notional still held from earlier days (position-cap input).
+    pub open_notional: f64,
+    /// Auto-settled results: (pnl_pct, settle_date). This is the scoreboard
+    /// that does not depend on whether anyone remembered to type a fill.
+    pub settles: Vec<(f64, String)>,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClosedTrade {
@@ -498,7 +518,40 @@ pub fn net_return_pct(buy: f64, sell: f64) -> f64 {
     (gross - costs) * 100.0
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// Round every float in a JSON tree to `places` decimals, leaving integers alone.
+///
+/// The published feed is the only rounding authority for its own numbers: a
+/// consumer that re-rounds `85.2310272` will pick its own precision, and two
+/// consumers showing two different scores for the same pick is a bug that looks
+/// like a data problem.
+pub fn round_floats(v: &mut serde_json::Value, places: u32) {
+    match v {
+        serde_json::Value::Number(n) => {
+            // Integers stay integers — `score: 85` must not become `85.0`.
+            if n.is_i64() || n.is_u64() {
+                return;
+            }
+            let Some(f) = n.as_f64() else { return };
+            let p = 10f64.powi(places as i32);
+            if let Some(rounded) = serde_json::Number::from_f64((f * p).round() / p) {
+                *n = rounded;
+            }
+        }
+        serde_json::Value::Array(a) => {
+            for x in a.iter_mut() {
+                round_floats(x, places);
+            }
+        }
+        serde_json::Value::Object(m) => {
+            for (_, x) in m.iter_mut() {
+                round_floats(x, places);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Stats {
     pub period: String,
     pub trades: i64,
@@ -517,6 +570,11 @@ pub struct TailpickOutput {
     pub sectors: Vec<Sector>,
     pub picks: Vec<Pick>,
     pub stats: Stats,
+    /// The honest scoreboard: every published signal auto-settled under the
+    /// published exit rule, whether or not anyone recorded a fill. `stats`
+    /// above stays the *live* track (only round-trips you actually typed).
+    #[serde(default)]
+    pub stats_auto: Stats,
     /// true when Eastmoney rate-limited and local boards.json fallback was used.
     pub degraded: bool,
     /// true when any gate input came from a snapshot rather than a live feed.
@@ -1085,13 +1143,22 @@ pub fn parse_local_limitups(v: &serde_json::Value) -> std::collections::HashSet<
 /// 14:30 实时指数涨跌：腾讯 qt.gtimg.cn（GBK）。字段 [3]=现价 [4]=昨收。
 /// 失败时返回 Err，run_analysis 会退回 signal-data 的 indices.json 快照。
 pub fn fetch_live_indices() -> Result<Vec<(String, f64)>, String> {
-    fetch_live_indices_with_source().map(|(v, _)| v)
+    fetch_live_indices_with_source().map(|(v, _)| v.into_iter().map(|q| (q.name, q.chg)).collect())
 }
 
 /// Live indices plus the name of the feed that actually answered, so the page
 /// can say which one is behind a gate decision.
 /// Index name -> percent change, plus which feed answered.
-pub type IndexSnapshot = (Vec<(String, f64)>, &'static str);
+pub type IndexSnapshot = (Vec<IndexQuote>, &'static str);
+
+/// One index row as the live feeds report it: name, percent change, and the
+/// last level when the feed carries one.
+#[derive(Clone, Debug)]
+pub struct IndexQuote {
+    pub name: String,
+    pub chg: f64,
+    pub last: Option<f64>,
+}
 
 pub fn fetch_live_indices_with_source() -> Result<IndexSnapshot, String> {
     if let Ok(v) = fetch_tencent_indices() {
@@ -1107,7 +1174,7 @@ pub fn fetch_live_indices_with_source() -> Result<IndexSnapshot, String> {
 /// So the redundancy is at the host/endpoint level rather than the vendor level
 /// — enough to survive one host being blocked, not enough to survive the vendor
 /// going down. Say so rather than implying a second opinion exists.
-fn fetch_tencent_indices() -> Result<Vec<(String, f64)>, String> {
+fn fetch_tencent_indices() -> Result<Vec<IndexQuote>, String> {
     for host in ["qt.gtimg.cn", "sqt.gtimg.cn"] {
         if let Ok(v) = fetch_quote_host(host) {
             if !v.is_empty() {
@@ -1119,7 +1186,7 @@ fn fetch_tencent_indices() -> Result<Vec<(String, f64)>, String> {
 }
 
 /// `qt`/`sqt` share one format: `v_sh000001="1~上证指数~000001~现价~昨收~今开~..."`.
-fn fetch_quote_host(host: &str) -> Result<Vec<(String, f64)>, String> {
+fn fetch_quote_host(host: &str) -> Result<Vec<IndexQuote>, String> {
     // 科创50/北证50 intentionally omitted: see is_gate_index.
     let url = format!("https://{host}/q=sh000001,sz399001,sz399006,sh000905,sh000852");
     let bytes = std::process::Command::new(curl_bin())
@@ -1130,7 +1197,7 @@ fn fetch_quote_host(host: &str) -> Result<Vec<(String, f64)>, String> {
         return Err("curl indices http failed".into());
     }
     let text = stocknote_quote::decode_gbk(&bytes.stdout);
-    let out = parse_quote_host_text(&text);
+    let out = parse_quote_host_quotes(&text);
     if out.is_empty() {
         Err("no live indices parsed".into())
     } else {
@@ -1140,6 +1207,15 @@ fn fetch_quote_host(host: &str) -> Result<Vec<(String, f64)>, String> {
 
 /// Pure half of the quote-host reader: `v_<sym>="1~名称~代码~现价~昨收~今开~…"`.
 pub fn parse_quote_host_text(text: &str) -> Vec<(String, f64)> {
+    parse_quote_host_quotes(text)
+        .into_iter()
+        .map(|q| (q.name, q.chg))
+        .collect()
+}
+
+/// Same parse, but keeps the last level (`f[3]`) so the page can print the
+/// index at 3924.15 instead of only +1.14%.
+pub fn parse_quote_host_quotes(text: &str) -> Vec<IndexQuote> {
     let mut out = Vec::new();
     for part in text.split(';') {
         let Some(eq) = part.find('=') else { continue };
@@ -1159,7 +1235,11 @@ pub fn parse_quote_host_text(text: &str) -> Vec<(String, f64)> {
             continue;
         };
         if prev > 0.0 && cur > 0.0 && !name.is_empty() && is_gate_index(&name) {
-            out.push((name, (cur - prev) / prev * 100.0));
+            out.push(IndexQuote {
+                name,
+                chg: (cur - prev) / prev * 100.0,
+                last: Some(cur),
+            });
         }
     }
     out
@@ -1169,7 +1249,7 @@ pub fn parse_quote_host_text(text: &str) -> Vec<(String, f64)> {
 /// includes the in-progress bar, so the move is simply last close vs previous
 /// close. One request per index, so it is slower and only used when both quote
 /// hosts fail.
-fn fetch_kline_indices() -> Result<Vec<(String, f64)>, String> {
+fn fetch_kline_indices() -> Result<Vec<IndexQuote>, String> {
     let mut out = Vec::new();
     for (sym, name) in [
         ("sh000001", "上证指数"),
@@ -1202,7 +1282,11 @@ fn fetch_kline_indices() -> Result<Vec<(String, f64)>, String> {
         }
         let (prev, last) = (&bars[bars.len() - 2], &bars[bars.len() - 1]);
         if prev.c > 0.0 && last.c > 0.0 {
-            out.push((name.to_string(), (last.c - prev.c) / prev.c * 100.0));
+            out.push(IndexQuote {
+                name: name.to_string(),
+                chg: (last.c - prev.c) / prev.c * 100.0,
+                last: Some(last.c),
+            });
         }
     }
     if out.is_empty() {
@@ -1239,7 +1323,7 @@ pub fn run_analysis_on(extra: Option<AnalysisExtras>, date: &str) -> TailpickOut
     let run_today = date == today_iso();
     // 1) Gate: prefer LIVE index quotes at 14:30; fall back to the
     // signal-data snapshot only if the live feed fails.
-    let mut indices: Vec<(String, f64)> = Vec::new();
+    let mut indices: Vec<IndexQuote> = Vec::new();
     let mut index_source = if run_today { "live" } else { "snapshot" };
     if run_today {
         match fetch_live_indices_with_source() {
@@ -1263,7 +1347,13 @@ pub fn run_analysis_on(extra: Option<AnalysisExtras>, date: &str) -> TailpickOut
                         .to_string();
                     let chg = it.get("chg").and_then(|x| x.as_f64()).unwrap_or(0.0);
                     if !name.is_empty() && is_gate_index(&name) {
-                        indices.push((name, chg));
+                        // The snapshot only carries the move; the page then
+                        // shows just the percent, which is honest.
+                        indices.push(IndexQuote {
+                            name,
+                            chg,
+                            last: it.get("last").and_then(|x| x.as_f64()),
+                        });
                     }
                 }
             }
@@ -1296,7 +1386,16 @@ pub fn run_analysis_on(extra: Option<AnalysisExtras>, date: &str) -> TailpickOut
         }
     }
     let (up, down) = breadth.unwrap_or((0, 0));
-    let gate = market_gate(&indices, up, down, index_source, breadth_source);
+    let pairs: Vec<(String, f64)> = indices.iter().map(|q| (q.name.clone(), q.chg)).collect();
+    let mut gate = market_gate(&pairs, up, down, index_source, breadth_source);
+    // Attach the level after the gate decision, so the gate keeps its simple
+    // (name, chg) contract and the display gets what the feed actually said.
+    for item in gate.indices.iter_mut() {
+        item.last = indices
+            .iter()
+            .find(|q| q.name == item.name)
+            .and_then(|q| q.last);
+    }
 
     // 2) Sector fund-flow + limit-up pool.
     let sector_url = "https://push2.eastmoney.com/api/qt/clist/get?pn=1&pz=40&po=1&fid=f62&fs=m%3A90%2Bt%3A2&fields=f12,f14,f2,f3,f62,f184";
@@ -1531,7 +1630,7 @@ pub fn run_analysis_on(extra: Option<AnalysisExtras>, date: &str) -> TailpickOut
     let _ = sector_of_code; // retained for future sector tagging of limit-ups
     let _ = code_owner;
     let degraded_flag = degraded && !sectors.is_empty();
-    let open_notional = extra.as_ref().map(|e| e.3).unwrap_or(0.0);
+    let open_notional = extra.as_ref().map(|e| e.open_notional).unwrap_or(0.0);
     // Fundamental landmines: a loss warning published tonight or a lock-up
     // expiring tomorrow. Built once per process; a failed fetch degrades to an
     // empty list rather than blocking the 14:30 run.
@@ -1562,9 +1661,9 @@ pub fn run_analysis_on(extra: Option<AnalysisExtras>, date: &str) -> TailpickOut
     }
     blacklisted.sort_by(|a, b| a.code.cmp(&b.code));
     // P0-2: attach persisted signal ids so users can call tailpick-fill <id>.
-    if let Some((ids, _, _, _)) = &extra {
+    if let Some(e) = &extra {
         for p in &mut picks {
-            p.signal_id = ids.iter().find(|(_, c)| c == &p.code).map(|(id, _)| *id);
+            p.signal_id = e.ids.iter().find(|(_, c)| c == &p.code).map(|(id, _)| *id);
         }
     }
 
@@ -1580,25 +1679,51 @@ pub fn run_analysis_on(extra: Option<AnalysisExtras>, date: &str) -> TailpickOut
         picks,
         stats: extra
             .as_ref()
-            .map(|e| stats_from_trades("all", &e.1))
-            .unwrap_or(Stats {
-                period: "all".into(),
-                trades: 0,
-                wins: 0,
-                losses: 0,
-                win_rate: 0.0,
-                profit_factor: 0.0,
-                avg_return: 0.0,
-            }),
+            .map(|e| stats_from_trades("all", &e.trades))
+            .unwrap_or_else(empty_stats),
+        stats_auto: extra
+            .as_ref()
+            .map(|e| {
+                stats_from_returns(
+                    "all",
+                    &e.settles.iter().map(|(p, _)| *p).collect::<Vec<f64>>(),
+                )
+            })
+            .unwrap_or_else(empty_stats),
         degraded: degraded_flag,
         stale: index_source == "snapshot" || breadth_source == "snapshot",
         // "local" breadth is same-day pipeline data: not stale, but not live.
-        pending_sells: extra.as_ref().map(|e| e.2.clone()).unwrap_or_default(),
+        pending_sells: extra
+            .as_ref()
+            .map(|e| e.pending.clone())
+            .unwrap_or_default(),
         blacklisted,
         // Filled by the CLI, which owns the DB handle: the analysis itself is
         // pure so the golden gate and the backtests can call it without a file.
         pattern_picks: Vec::new(),
     }
+}
+
+/// A zeroed Stats for the "nothing recorded yet" case. The page renders this as
+/// an em dash rather than 0%, because "no data" and "lost everything" are not
+/// the same claim.
+pub fn empty_stats() -> Stats {
+    Stats {
+        period: "all".into(),
+        trades: 0,
+        wins: 0,
+        losses: 0,
+        win_rate: 0.0,
+        profit_factor: 0.0,
+        avg_return: 0.0,
+    }
+}
+
+/// Stats straight from already-computed per-trade returns. The auto scoreboard
+/// arrives this way: `tailpick_settles` stores the net percentage, so there is
+/// no round-trip to re-derive.
+pub fn stats_from_returns(period: &str, returns: &[f64]) -> Stats {
+    compute_stats(period, returns)
 }
 
 /// Fee-adjusted stats from real closed trades, filtered by the SELL (close)
@@ -1887,70 +2012,113 @@ mod tests {
         }
     }
 
-    #[test]
-    fn settle_records_the_first_bar_after_the_signal_and_skips_today() {
-        let dir = std::env::temp_dir().join(format!("sn-settle-{}", std::process::id()));
+    fn settle_db_with(
+        signals: &[(&str, &str, f64, f64)],
+    ) -> (std::path::PathBuf, stocknote_db::Database) {
+        // A unique directory per call: these tests run in parallel, and a
+        // shared path means one test deletes another's database mid-assert.
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("sn-settle-{}-{seq}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db = stocknote_db::Database::open(&dir.join("t.db")).unwrap();
         db.ensure_schema().unwrap();
-        for (date, code, price) in [
-            ("2026-12-01", "000001", 10.0),
-            ("2026-12-07", "000002", 20.0),
-        ] {
+        for (date, code, price, stop) in signals {
             db.upsert_tailpick_signal(
-                date,
-                code,
-                "x",
-                "行业",
-                price,
-                80,
-                "s1",
-                "c",
-                "f",
-                true,
-                price * 0.95,
-                100,
+                date, code, "x", "行业", *price, 80, "s1", "c", "f", true, *stop, 100,
             )
             .unwrap();
         }
-        let fake = |code: &str| {
-            let d = if code == "000001" {
-                vec![
-                    ("2026-12-01", 10.0),
-                    ("2026-12-02", 10.5),
-                    ("2026-12-03", 11.0),
-                ]
-            } else {
-                vec![("2026-12-07", 20.0)]
-            };
-            Some(
-                d.into_iter()
-                    .map(|(d, c)| stocknote_review::Bar {
-                        d: d.to_string(),
-                        o: c,
-                        h: c,
-                        l: c,
-                        c,
-                        v: 1.0,
-                    })
-                    .collect(),
-            )
-        };
-        let n = settle_with(&db, fake).unwrap();
-        // Only the 12-01 signal has a later bar; the 12-07 one is still open.
-        assert_eq!(n, 1);
-        let rows = db.list_tailpick_settles().unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].3, "2026-12-01");
-        assert!((rows[0].4 - 10.5).abs() < 1e-9);
-        assert!(
-            rows[0].5 > 0.0 && rows[0].5 < 5.0,
-            "net of costs, {}",
-            rows[0].5
+        (dir, db)
+    }
+
+    fn bars(rows: &[(&str, f64, f64)]) -> Vec<stocknote_review::Bar> {
+        rows.iter()
+            .map(|(d, c, l)| stocknote_review::Bar {
+                d: d.to_string(),
+                o: *c,
+                h: c.max(*l),
+                l: *l,
+                c: *c,
+                v: 1.0,
+            })
+            .collect()
+    }
+
+    /// s1 holds 10 sessions: the exit is the 10th bar after the signal, not the
+    /// first one. Settling next-day here would score a rule the page never
+    /// tells anyone to trade.
+    #[test]
+    fn settle_hold_rule_exits_on_the_nth_session() {
+        let (dir, db) = settle_db_with(&[("2026-12-01", "000001", 10.0, 5.0)]);
+        let mut rows: Vec<(String, f64, f64)> = vec![("2026-12-01".into(), 10.0, 10.0)];
+        for i in 2..=12 {
+            rows.push((format!("2026-12-{i:02}"), 10.0 + i as f64 * 0.1, 9.5));
+        }
+        let data = bars(
+            &rows
+                .iter()
+                .map(|(d, c, l)| (d.as_str(), *c, *l))
+                .collect::<Vec<_>>(),
         );
-        // Idempotent: a second run has nothing left to do.
+        let n = settle_with(&db, move |_| Some(data.clone())).unwrap();
+        assert_eq!(n, 1);
+        let got = db.list_tailpick_settles().unwrap();
+        // 12-01 + 10 sessions = 12-11, close 11.1.
+        assert_eq!(got[0].settle_date, "2026-12-11");
+        assert!((got[0].close - 11.1).abs() < 1e-9, "close {}", got[0].close);
+        assert_eq!(got[0].rule, stocknote_db::SETTLE_RULE_HOLD);
         assert_eq!(settle_with(&db, |_| None).unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A young signal has no result yet. Inventing one from a partial window
+    /// would make an open trade look finished.
+    #[test]
+    fn settle_hold_rule_waits_for_the_whole_window() {
+        let (dir, db) = settle_db_with(&[("2026-12-01", "000001", 10.0, 5.0)]);
+        let data = bars(&[("2026-12-02", 10.2, 9.9), ("2026-12-03", 10.4, 10.0)]);
+        assert_eq!(settle_with(&db, move |_| Some(data.clone())).unwrap(), 0);
+        assert!(db.list_tailpick_settles().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The stop ends the trade whenever it is touched — the N-th session never
+    /// arrives, and the loss is the stop, not that session's close.
+    #[test]
+    fn settle_stop_loss_ends_the_trade_early() {
+        let (dir, db) = settle_db_with(&[("2026-12-01", "000001", 10.0, 9.0)]);
+        let data = bars(&[
+            ("2026-12-02", 9.8, 9.4),
+            ("2026-12-03", 9.2, 8.6), // low 8.6 <= stop 9.0
+            ("2026-12-04", 9.0, 8.8),
+        ]);
+        assert_eq!(settle_with(&db, move |_| Some(data.clone())).unwrap(), 1);
+        let got = db.list_tailpick_settles().unwrap();
+        assert_eq!(
+            got[0].settle_date, "2026-12-03",
+            "exit on the bar that touched the stop"
+        );
+        assert!(
+            (got[0].close - 9.0).abs() < 1e-9,
+            "filled at the stop, not the close"
+        );
+        assert!(got[0].pnl_pct < 0.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The legacy next-session rule stays reachable for comparison, tagged so a
+    /// rebuild never mixes the two into one win rate.
+    #[test]
+    fn settle_next_day_rule_is_still_selectable() {
+        let (dir, db) = settle_db_with(&[("2026-12-01", "000001", 10.0, 5.0)]);
+        let data = bars(&[("2026-12-02", 10.5, 10.2), ("2026-12-03", 11.0, 10.8)]);
+        let n = settle_with_rule(&db, move |_| Some(data.clone()), ExitRule::NextDay).unwrap();
+        assert_eq!(n, 1);
+        let got = db.list_tailpick_settles().unwrap();
+        assert_eq!(got[0].settle_date, "2026-12-02");
+        assert_eq!(got[0].rule, stocknote_db::SETTLE_RULE_NEXT_DAY);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

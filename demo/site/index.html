@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>融合原型 · 台账股票复盘</title>
 <style>
-  :root { --bg:#0f1115; --card:#191d26; --line:#2a3040; --fg:#e8eaf0; --dim:#9aa3b5; --hi:#4da3ff; --up:#ef5350; --down:#26a69a; }
+  :root { --bg:#0f1115; --card:#191d26; --line:#2a3040; --fg:#e8eaf0; --dim:#9aa3b5; --hi:#4da3ff; --up:#ef5350; --down:#26a69a; --warn:#f0b429; }
   * { box-sizing:border-box; }
   body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; padding:16px; }
   h1 { font-size:18px; margin:0 0 4px; }
@@ -117,7 +117,7 @@
   <div class="card">
     <label>回测统计</label>
     <div id="tp-stats" class="status">—</div>
-    <div id="tp-due" class="status" style="color:#a60"></div>
+    <div id="tp-due" class="status" style="color:var(--warn)"></div>
   </div>
 </div>
 </div><!-- /section-tailpick -->
@@ -562,9 +562,9 @@ function renderTailpick(d){
   strong.textContent=gate.ok===true?'可交易':'大盘大跌·今日不交易';
   g.appendChild(strong);
   if(gate.reason){ const span=document.createElement('span'); span.textContent=' · '+String(gate.reason); g.appendChild(span); }
-  if(d.degraded===true){ const b=document.createElement('em'); b.style.cssText='color:#a60;font-style:normal;margin-left:8px'; b.textContent='⚠ 数据源降级（本地板块兜底）· 本份信号不发布、不可交易'; g.appendChild(b); }
+  if(d.degraded===true){ const b=document.createElement('em'); b.style.cssText='color:var(--warn);font-style:normal;margin-left:8px'; b.textContent='⚠ 数据源降级（本地板块兜底）· 本份信号不发布、不可交易'; g.appendChild(b); }
   if(d.stale===true || gate.index_source==='snapshot' || gate.breadth_source==='snapshot'){
-    const b=document.createElement('em'); b.style.cssText='color:#a60;font-style:normal;margin-left:8px';
+    const b=document.createElement('em'); b.style.cssText='color:var(--warn);font-style:normal;margin-left:8px';
     b.textContent='⚠ 非实时数据（指数:'+tpVal(gate.index_source)+' 宽度:'+tpVal(gate.breadth_source)+'）';
     g.appendChild(b);
   }
@@ -607,15 +607,30 @@ function renderTailpick(d){
     const tb=document.querySelector('#tp-picks tbody');
     if(tb){ tb.textContent='';
       const tr=document.createElement('tr'); const td=document.createElement('td');
-      td.colSpan=17; td.style.cssText='color:#a60;padding:10px';
+      td.colSpan=17; td.style.cssText='color:var(--warn);padding:10px';
       td.textContent='数据源降级，本次不给出选股结果（避免把概念板块当行业选股）。';
       tr.appendChild(td); tb.appendChild(tr); }
   }else{
     renderPicks(d.picks);
   }
   const s=d.stats||{};
-  document.getElementById('tp-stats').textContent=
-    `周期 ${tpVal(s.period)} ｜ 交易 ${tpNum(s.trades)} ｜ 盈利 ${tpNum(s.wins)} ｜ 亏损 ${tpNum(s.losses)} ｜ 胜率 ${tpNum(s.win_rate)} ｜ 盈亏比 ${tpNum(s.profit_factor)} ｜ 平均收益 ${tpNum(s.avg_return)}`;
+  // Two scoreboards, because they answer different questions:
+  //   实盘 — only the round-trips you actually recorded (win rate over trades
+  //          you really made; empty until you type fills);
+  //   自动 — every published signal settled by the published rule, whether or
+  //          not anyone recorded a fill. This is the one that can say whether
+  //          the strategy works, and it must never be confused with the other.
+  function fmtBoard(o,label){
+    const n=Number(o.trades)||0;
+    if(!n) return label+'：暂无已结算信号';
+    return `${label}：交易 ${n} ｜ 盈利 ${tpNum(o.wins)} ｜ 亏损 ${tpNum(o.losses)} ｜ 胜率 ${tpNum(o.win_rate)}% ｜ 盈亏比 ${tpNum(o.profit_factor)} ｜ 平均收益 ${tpNum(o.avg_return)}%`;
+  }
+  const a=d.stats_auto||{};
+  const board=document.getElementById('tp-stats');
+  // textContent collapses newlines unless the box keeps them.
+  board.style.whiteSpace='pre-line';
+  board.textContent=
+    fmtBoard(s,'实盘成交') + '　\n' + fmtBoard(a,'自动结算（按公布规则）');
   const due=document.getElementById('tp-due');
   due.textContent='';
   if(Array.isArray(d.pending_sells)&&d.pending_sells.length){

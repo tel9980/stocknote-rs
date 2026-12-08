@@ -3,18 +3,39 @@
 # 由 DSH schedule 在每个交易日 14:30 触发；幂等，同日重跑更新 tailpick.json。
 set -euo pipefail
 
+# 所有相对路径（data/tailpick.db、scripts/curl）都以仓库根为基准：cron 的 cwd
+# 是 /root，不钉住 ROOT 的话 DB 会落到 /root/data/tailpick.db，一次都不报错，
+# 只是库越跑越空。
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+
 export PATH=/root/.cargo/bin:/root/.dsh/bin:$PATH
 # in-repo curl shim (system has no curl; the old /tmp/bin copy could be wiped)
-export STOCKNOTE_CURL="$(cd "$(dirname "$0")" && pwd)/curl"
+export STOCKNOTE_CURL="$ROOT/scripts/curl"
 export CARGO_HOME=/root/.cargo RUSTUP_HOME=/root/.rustup CARGO_TARGET_DIR=/root/.cargo/target
-export GH_TOKEN="$(grep -oP '(?<=^GITHUB_TOKEN=).*' /root/.dsh/.env | head -1)"
+GH_TOKEN="$(grep -oP '(?<=^GITHUB_TOKEN=).*' /root/.dsh/.env 2>/dev/null | head -1 || true)"
+if [ -z "$GH_TOKEN" ]; then
+  echo "WARN: /root/.dsh/.env 里没有 GITHUB_TOKEN，推送大概率失败" >&2
+fi
+export GH_TOKEN
 
-ROOT=/workspace/stocknote-rs
 DATA=/tmp/signal-data-tailpick
-DB="${TAILPICK_DB:-/workspace/stocknote-rs/data/tailpick.db}"
+DB="${TAILPICK_DB:-$ROOT/data/tailpick.db}"
 LOCK=/tmp/tailpick-publish.lock
+RUN_LOG=/tmp/tailpick-run.log
 
 mkdir -p "$(dirname "$DB")"
+
+# 预编译二进制优先：`cargo run` 每次都要先校验整个 workspace 的指纹，冷启动
+# 十几秒；14:30 这一分钟里能省就省。源码比二进制新时才回退到 cargo run。
+BIN="$CARGO_TARGET_DIR/release/stocknote"
+cargo_run() {
+  if [ -x "$BIN" ] && [ -z "$(find "$ROOT/crates" "$ROOT/apps" -newer "$BIN" -name '*.rs' -print -quit 2>/dev/null)" ]; then
+    "$BIN" "$@"
+  else
+    cargo run -q -p stocknote-cli -- "$@"
+  fi
+}
 
 # --- health reporting -------------------------------------------------------
 # Every run, successful or not, leaves out/health.json in signal-data. Without
@@ -31,6 +52,8 @@ ensure_clone() {
   fi
 }
 
+# 只取几个标量计数，不要把整份 tailpick.json 塞进 health.json：那个文件以前
+# 有一百多 KB，面板每次刷新都要先下载一遍完整信号表才能读到一行状态。
 health_json() { # status stage message
   python3 - "$1" "$2" "$3" "${4:-}" <<'HEALTH'
 import json, sys, datetime
@@ -45,7 +68,15 @@ rec = {
 }
 if extra:
     try:
-        rec.update(json.load(open(extra)))
+        sig = json.load(open(extra))
+        rec["signals"] = {
+            "date": sig.get("date"),
+            "gate_ok": bool((sig.get("gate") or {}).get("ok")),
+            "sectors": len(sig.get("sectors") or []),
+            "picks": len(sig.get("picks") or []),
+            "degraded": bool(sig.get("degraded")),
+            "stale": bool(sig.get("stale")),
+        }
     except Exception:
         pass
 print(json.dumps(rec, ensure_ascii=False, indent=2))
@@ -62,7 +93,7 @@ push_health() { # status stage message
     git add out/health.json
     # `git diff --cached --quiet && exit 0` would skip the commit on exactly
     # the run that has something to commit (quiet exits 1 when staged changes
-    # exist), so branch explicitly instead.
+    # exist), so branch explicitly.
     if git diff --cached --quiet; then
       exit 0
     fi
@@ -92,8 +123,7 @@ fi
 # 14:55 复核价模式：把当天信号按最新价再报一次，用来决定"还追不追"。
 # 只写 out/tailpick-check.json，不碰 tailpick.json，也不改库里的信号。
 if [ "${1:-}" = "--check" ]; then
-  cd "$ROOT"
-  if ! cargo run -q -p stocknote-cli -- tailpick-check --db "$DB" --out /tmp/tailpick-check.json; then
+  if ! cargo_run tailpick-check --db "$DB" --out /tmp/tailpick-check.json; then
     echo "SKIP: 复核价生成失败，保留上一版"
     exit 0
   fi
@@ -120,7 +150,7 @@ fi
 # 0) 交易日/节假日闸门：用腾讯实时指数行情自带的时间戳(f30, YYYYMMDDHHMMSS)
 # 判断今天是否开市；休市时静默退出，不覆盖已有信号。
 TODAY="$(date +%F)"
-SHIM="$(cd "$(dirname "$0")" && pwd)/curl"
+SHIM="$ROOT/scripts/curl"
 QUOTE_FILE="$(mktemp)"
 "$SHIM" -fsSL --max-time 20 'https://qt.gtimg.cn/q=sh000001' -o "$QUOTE_FILE" 2>/dev/null || true
 QD="$(python3 -c '
@@ -139,26 +169,46 @@ if [ "${QD}" != "${COMPACT}" ]; then
   exit 0
 fi
 
-# 0.5) 每日快照：settles 表只存在本地，文件丢了记分板就没了。
-# VACUUM INTO 是 WAL 库唯一一致的拷贝方式；保留最近 7 份。
+# 0.5) 快照：settles 表只存在本地，文件丢了记分板就没了。
+# 每天只备 tailpick 三张表（几十 KB），周日的整库备份（约 195MB）保留 4 份：
+# 用 195MB×7 去保护一张 20KB 的记分板没有意义，真正需要的是能撑住磁盘满的
+# 小副本 + 一份能整库回滚的周备份。
 if [ -f "$DB" ]; then
   BK_DIR="$(dirname "$DB")/backups"
   mkdir -p "$BK_DIR"
-  if cargo run -q -p stocknote-cli -- backup --db "$DB" --out "$BK_DIR/tailpick-$(date +%Y%m%d).db" >/dev/null 2>&1; then
-    ls -1t "$BK_DIR"/tailpick-*.db 2>/dev/null | tail -n +8 | while read -r old; do rm -f "$old"; done
-    echo "OK: 数据库快照 $(date +%Y%m%d)"
+  if cargo_run backup --db "$DB" --lite --out "$BK_DIR/tailpick-$(date +%Y%m%d)-lite.db" >/dev/null 2>&1; then
+    ls -1t "$BK_DIR"/tailpick-*-lite.db 2>/dev/null | tail -n +8 | while read -r old; do rm -f "$old"; done
+    echo "OK: 数据库快照(lite) $(date +%Y%m%d)"
   else
     echo "NOTE: 数据库快照失败（不影响主流程）"
+  fi
+  # 老版本每天存一份整库（187MB/份）。新方案上线后它们只该留最近一份，
+  # 否则和 lite 并存会把磁盘慢慢吃掉。
+  ls -1t "$BK_DIR"/tailpick-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9].db 2>/dev/null \
+    | tail -n +2 | while read -r old; do rm -f "$old"; done
+  if [ "$(date +%u)" = "7" ]; then
+    if cargo_run backup --db "$DB" --out "$BK_DIR/full-$(date +%Y%m%d).db" >/dev/null 2>&1; then
+      ls -1t "$BK_DIR"/full-*.db 2>/dev/null | tail -n +5 | while read -r old; do rm -f "$old"; done
+      echo "OK: 整库快照(周日) $(date +%Y%m%d)"
+    else
+      echo "NOTE: 整库快照失败（不影响主流程）"
+    fi
   fi
 fi
 
 # 1) 跑分析，产出 JSON（信号落到本地 DB，供 tailpick-show/tailpick-fill 统计）
-cd "$ROOT"
 # The live index/breadth feeds are the only rate-limited calls. A single 429 at
 # 14:30 used to mark the whole run stale and block publishing for the day, so
 # retry once before giving up.
+# 输出写进日志文件再打出来：直接 `cargo run` 时，一个编译错误或 panic 会被
+# 后面的 json.tool 抢先报成「生成的 JSON 无效」，真正的病因看不到。
 run_analysis() {
-  cargo run -q -p stocknote-cli -- tailpick --db "$DB" --out /tmp/tailpick.json --force
+  if cargo_run tailpick --db "$DB" --out /tmp/tailpick.json --force 2>&1 | tee "$RUN_LOG"; then
+    return 0
+  fi
+  echo "ERROR: 分析进程失败，日志尾部：" >&2
+  tail -n 20 "$RUN_LOG" >&2
+  return 1
 }
 # 0) 底部放量回踩要全市场「昨天」的日线，本地仓库里得有。补一次昨天的盘后包：
 #    一个请求、约 3 秒，缺了才跑。失败不阻塞主流程——没有仓库就没有这一块，
@@ -175,12 +225,12 @@ try:
 except Exception:
     sys.exit(1)
 HASBAR
-    cargo run -q -p stocknote-cli -- tdx-sync --db "$DB" --from="$YDAY" --to="$(date +%F)" \
+    cargo_run tdx-sync --db "$DB" --from="$YDAY" --to="$(date +%F)" \
       || echo "NOTE: 日线仓库没更新上（底部放量回踩这块会是空的）"
   fi
 fi
 
-run_analysis
+run_analysis || { push_health "error" "analyze" "分析进程失败"; exit 1; }
 is_stale() {
   python3 - <<'STALECHK'
 import json
@@ -209,7 +259,7 @@ python3 -m json.tool /tmp/tailpick.json >/dev/null || { echo "ERROR: generated J
 # Strategy heat: momentum and mean reversion take turns, so the useful thing to
 # show at 14:30 is which family has been working lately. This is context for a
 # human, not a forecast — a failed heat run must not block the signal.
-if cargo run -q -p stocknote-cli -- tailpick-heat --universe=60 --lookback=20 --hold=5 --out=/tmp/heat.json >/dev/null 2>&1; then
+if cargo_run tailpick-heat --universe=60 --lookback=20 --hold=5 --out=/tmp/heat.json >/dev/null 2>&1; then
   python3 - <<'HEATMERGE'
 import json
 try:
@@ -260,9 +310,41 @@ fi
 
 # 2) 推送到 signal-data 的 out/tailpick.json（浅克隆，只改这一个文件）
 ensure_clone || { echo "ERROR: clone failed" >&2; exit 1; }
+
+# 缩水闸门：同日重跑（手动补跑、或 14:30 之后又触发一次）时，收盘后的价格与
+# 盘中不同，选出来的票可能更少。线上已经在展示的 3 只被替换成 2 只，等于用
+# 事后数据抹掉了一条已经公示的信号。同日只允许「不减少」，减少就保留上一版。
+SHRINK_MSG="$(python3 - "$DATA/out/tailpick.json" /tmp/tailpick.json <<'SHRINK'
+import json, sys
+old_p, new_p = sys.argv[1], sys.argv[2]
+try:
+    old = json.load(open(old_p))
+except Exception:
+    print(''); raise SystemExit(0)
+try:
+    new = json.load(open(new_p))
+except Exception:
+    print('new JSON unreadable'); raise SystemExit(0)
+if old.get('date') != new.get('date'):
+    print(''); raise SystemExit(0)
+# 大盘闸门关闭（今天不交易）是必须发布的状态变化：票数从 3 变 0 是结论，
+# 不是缩水。只有「仍然开仓、却比线上少」才拦。
+if not (new.get('gate') or {}).get('ok'):
+    print(''); raise SystemExit(0)
+o, n = len(old.get('picks') or []), len(new.get('picks') or [])
+if n < o:
+    print('同日重跑会缩水：线上 %d 只 -> 本次 %d 只（保留线上版）' % (o, n))
+SHRINK
+)"
+if [ -n "$SHRINK_MSG" ]; then
+  echo "SKIP: 不覆盖已公示信号 — $SHRINK_MSG"
+  push_health "skip" "shrink" "$SHRINK_MSG" /tmp/tailpick.json
+  exit 0
+fi
+
 cp /tmp/tailpick.json "$DATA/out/tailpick.json"
 # 基本面排雷清单：业绩爆雷 + 临近解禁。单独一个文件，失败不影响主信号发布。
-if cargo run -q -p stocknote-cli -- tailpick-blacklist --out /tmp/blacklist.json >/dev/null 2>&1; then
+if cargo_run tailpick-blacklist --out /tmp/blacklist.json >/dev/null 2>&1; then
   cp /tmp/blacklist.json "$DATA/out/blacklist.json"
   echo "OK: blacklist.json $(python3 -c 'import json;print(len(json.load(open("/tmp/blacklist.json"))["entries"]))') 只"
 else
@@ -273,7 +355,11 @@ cd "$DATA"
 git config user.name  "tailpick-bot"
 git config user.email "tailpick-bot@users.noreply.github.com"
 git add out/tailpick.json out/health.json
-[ -f "$DATA/out/blacklist.json" ] && git add out/blacklist.json
+# `[ -f x ] && git add x` 在 set -e 下是致命写法：文件不存在时整条语句返回 1，
+# 脚本当场退出，连 push 都轮不到。
+if [ -f "$DATA/out/blacklist.json" ]; then
+  git add out/blacklist.json
+fi
 if ! git diff --cached --quiet; then
   git commit -q -m "chore: 尾盘选股信号 $(date +%F\ %H:%M)"
   if ! git push -q origin main; then
@@ -284,3 +370,27 @@ if ! git diff --cached --quiet; then
 else
   echo "OK: tailpick.json unchanged, skip push"
 fi
+
+# 3) 回读校验：push 成功不等于内容就是我们要发的那份（浅克隆、并发、分支保护
+#    都可能让 push 静默变成「无事发生」）。读一遍远端分支上的文件，确认日期和
+#    票数都对得上，才算发布成功。
+python3 - "$DATA" <<'VERIFY'
+import json, subprocess, sys
+data = sys.argv[1]
+try:
+    raw = subprocess.check_output(
+        ["git", "-C", data, "show", "origin/main:out/tailpick.json"], text=True
+    )
+    remote = json.loads(raw)
+    local = json.load(open('/tmp/tailpick.json'))
+except Exception as e:
+    print('ERROR: 回读校验失败 (%s)' % e)
+    raise SystemExit(1)
+rp, lp = len(remote.get('picks') or []), len(local.get('picks') or [])
+if remote.get('date') != local.get('date') or rp != lp:
+    print('ERROR: 远端与本次不一致 date=%s/%s picks=%d/%d'
+          % (remote.get('date'), local.get('date'), rp, lp))
+    raise SystemExit(1)
+print('OK: 远端已确认 date=%s picks=%d updated=%s'
+      % (remote.get('date'), rp, remote.get('updated')))
+VERIFY

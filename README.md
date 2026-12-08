@@ -60,8 +60,15 @@ stocknote tailpick --db /tmp/tailpick.db --out /tmp/tailpick.json --force
 # 记录真实成交：signal_id 来自 tailpick-show 的第一列
 stocknote tailpick-fill 1 buy 23.50 --shares 100 --date 2026-12-07 --db /tmp/tailpick.db
 stocknote tailpick-fill 1 sell 24.20 --shares 100 --date 2026-12-08 --db /tmp/tailpick.db
-# 次日卖出后看盈亏；--period=month|year|all 做月末/年终统计
-stocknote tailpick-settle --db /tmp/tailpick.db      # 自动回填每个信号的次日结果（无需手填）
+# 按公布规则自动结算（无需手填）：s4 持 5 个交易日、其余持 10 个交易日，先触止损先出场
+stocknote tailpick-settle --db /tmp/tailpick.db
+# 换了规则想重算：--rebuild 先清空再按单一规则重算，避免两种口径混进同一个胜率
+stocknote tailpick-settle --db /tmp/tailpick.db --rebuild --rule=hold
+# 只看「次日卖出」这个旧口径（对比用，rule 列会标 next_day）
+stocknote tailpick-settle --db /tmp/tailpick.db --rule=next-day
+# 备份：lite 只备 tailpick 三张表（几十 KB），不带 187MB 的日线仓库
+stocknote backup --db /tmp/tailpick.db --lite --out /tmp/tailpick-lite.db
+stocknote backup --db /tmp/tailpick.db --out /tmp/tailpick-full.db
 stocknote tailpick-show --db /tmp/tailpick.db --period=month
 # 回测同一份策略：按历史日线逐日滚动，次日收盘卖出（含费）
 stocknote tailpick-backtest --codes=600000,000001 --from=2026-01-01 --to=2026-12-31
@@ -97,8 +104,20 @@ stocknote tailpick-check --db /tmp/tailpick.db --out /tmp/tailpick-check.json
 - 停牌与除权：最后一根 K 线距分析日超过 10 个自然日 → 视为停牌跳过（陈旧窗口照样能算出「很确定」的分数）；相邻收盘价单日变动超过 30% → 视为除权跳空或数据错误，整只票跳过。
 - 东财限流/休市：`scripts/tailpick-publish.sh` 用腾讯实时行情时间戳判断交易日，非交易日静默跳过。
 - 网络工具：`scripts/curl` 是仓库内置的最小 curl（系统无 curl、`/tmp` 会被清理），无需外部依赖。
-- 一键发布：`scripts/tailpick-publish.sh`（跑分析 + 把含真实统计/待卖提醒的 `tailpick.json` 推到 signal-data；flock 防并发、`json.tool` 校验、推送失败非零退出）。
+- 一键发布：`scripts/tailpick-publish.sh`（跑分析 + 把含真实统计/待卖提醒的 `tailpick.json` 推到 signal-data；flock 防并发、`json.tool` 校验、推送失败非零退出）。几个容易被忽略的守卫：
+  - **钉住仓库根**：脚本从自身路径推 `ROOT` 并 `cd`，否则 cron 的 cwd 是 `/root`，DB 会落到 `/root/data/tailpick.db`，一次都不报错，只是库越跑越空。
+  - **缩水闸门**：同日重跑（收盘后价变了）可能选出更少的票，把线上已公示的 3 只换成 2 只等于用事后数据抹掉一条信号。同日只允许「不减少」；大盘闸门关闭（今天不交易）不算缩水，照常发布。
+  - **回读校验**：push 成功不等于内容对——`git show origin/main:out/tailpick.json` 读回来比对日期和票数，才算发布成功。
+  - **失败要看得见**：分析进程输出写进 `/tmp/tailpick-run.log`，失败时打日志尾部并上报 `health.json`（`status=error`），不再被 `json.tool` 抢报成「JSON 无效」。
+  - **备份分层**：每天 `--lite` 只备 tailpick 三张表（几十 KB，留 7 份），周日整库备一份（约 187MB，留 4 份）。用 187MB×7 去保护一张 20KB 的记分板没有意义。
+  - **预编译二进制优先**：`target/release/stocknote` 比源码新就直接跑，省掉 `cargo run` 的指纹校验；源码更新了才回退。
+  - `health.json` 只带 `date/status/stage/message` 和几个计数（约 270 字节），不再把整份 `tailpick.json` 塞进去。
 - 页面新鲜度：fp.1211.cc.cd「尾盘选股」只在 JSON 日期=今天且 `updated≥14:30` 时展示为今日信号，否则提示「等待 14:30 发布」，不把旧文件当今日结果。
+- 页面发布与体检（`scripts/site-deploy.sh` / `scripts/site-smoke.sh`）：站点是纯静态 HTML（`demo/site`，唯一副本；`/workspace/fusion-review/demo/site` 现在是指向它的软链，不要再各改一份）。
+  - `site-deploy.sh`：先跑 `demo/page-smoke.js`（页面脚本 + 引擎日期接缝），再做**配色回归检查**——深色主题里出现亮度 >0.5 的背景块、或又用回 `#a60`（对比度 2.5:1）就直接拒绝部署；通过才 `wrangler pages deploy`，最后回读线上确认是新版本。
+  - `site-smoke.sh`：只读体检——页面 200 且含「尾盘选股」、已含 `--warn`（证明不是旧缓存）、`tailpick.json` 日期够新、`stats_auto` 与 `indices[].last` 字段在。新字段要等下一次 14:30 发布才会出现，所以默认只 WARN，`--strict` 才当失败（发布过一次之后再用）。
+- 数值口径：发布前统一 `round_floats(2)`，`tailpick.json` 里不再出现 `85.2310272` 这种浮点尾巴；整数（如 `score: 85`）保持整数。页面 `tpNum()` 只做兜底，发布端才是唯一的取整权威。
+- 指数点位：行情源带现价（腾讯 `f[3]`），`indices[].last` 因此有值，页面显示「上证指数 3639.59 (+1.08%)」；只有快照兜底（`stale`）时才没有点位，页面就只显示涨跌幅，不打印空的 `-`。
 - 发布闸门（P0-3）：`date≠今天` / `stale=true` / `gate ok 但 0 picks` 三种情况拒绝推送并保留上一版，避免限流产出的空信号覆盖好数据。
 - 闸门分层（P1-4）：上证/深证 -2.0%，创业板指/科创50 -3.0%，中证500/1000 -2.5%，北证50 -3.5%；按 `跌幅/阈值` 归一化取最差，避免高波动指数日常波动误关。
 - 市场宽度（P1-1）：优先东财实时全A，失败改用本地 `px.json`（零网络），再退 `stats.json` 快照，来源写进 `breadth_source`。
@@ -107,7 +126,8 @@ stocknote tailpick-check --db /tmp/tailpick.db --out /tmp/tailpick-check.json
 - 板块去重：同一行业只取一只。`industry_key()` 把「白酒Ⅱ / 白酒Ⅲ」这类分级后缀归一，避免同一行业占满 Top3。
 - 板块来源与降级的关系：新浪行业在位时 `degraded=false`，照常发布；只有东财和新浪同时挂掉才降级，此时发布闸门拦下不发。
 - 降级不发布：板块接口挂掉时 `degraded=true`，此时候选池来自本地 `boards.json`，里面概念板块（如「昨日连板_含一字」）和行业板块混在一起，选出来的其实是「昨天连板的票」。因此 `scripts/tailpick-publish.sh` 遇到 `degraded=true` 直接 SKIP 并保留上一版，页面也不展示选股表——宁可今天没信号，也不发次品。
-- 次日结果自动回填（`tailpick-settle`）：每个信号记录「信号日之后第一根日线」的开高低收，用与回测一致的成本模型算 `pnl_pct` 存入 `tailpick_settles`。这样胜率不再依赖你有没有手工记成交，`tailpick-show` 会同时打印 `AUTO-STATS`（自动）和 `STATS`（手工）两行。
+- 自动结算（`tailpick-settle`）：按**页面公布的出场规则**结算，而不是次日卖出——s4 持 5 个交易日、其余持 10 个交易日，窗口内先触止损就以止损价出场，窗口没走完就留空（不猜）。`tailpick_settles.rule` 记录口径（`hold` / `next_day`），`--rebuild` 换规则时先清空，两种口径永不混进同一个胜率。用与回测一致的成本模型算 `pnl_pct`；`close` 列存**实际出场价**（止损出场时是止损价），保证 `close` 和 `pnl_pct` 自洽。
+- 两个记分板：`stats` 是**实盘**（只算你真记了成交的回合，没记就是空）；`stats_auto` 是**自动结算**（每条公示信号都按公布规则结算，不看有没有人记账）。页面上分两行显示，`tailpick.json` 里分别是 `stats` 和 `stats_auto`。判断策略行不行要看后者，看你自己执行得怎么样看前者——把两者混成一个数字，等于用「我没买」来伪造胜率。
 - 回测真实性（P1-3）：买入加 +0.1% 滑点、卖出减 0.1%；涨停（主板 10%/创业科创 20%/北交所 30%）买不进、跌停卖不出的样本计入 `skipped_unfillable` 并剔除。
 - 分策略归因（P1-5）：回测输出 `by_strategy`，按 s1/s2/s3/s4 分别给胜率与盈亏因子。
 - 标的过滤（P1-6）：**不做科创板（688/689）、北交所（43x/8xx/920）、ST/*ST/PT、退市整理期（名称含「退」）**。选股候选池、回测、涨停加分三处同时过滤；名称未知时只按代码过滤，不误杀。选股、回测、涨停加分三处同时过滤；闸门也不再参考科创50/北证50——不持有的标的，其暴跌不该关掉主板。
