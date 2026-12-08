@@ -455,7 +455,15 @@ pub fn run_horizon_matrix_with<F>(
 where
     F: Fn(&str) -> Option<Vec<stocknote_review::Bar>>,
 {
-    run_horizon_inner(codes, from, to, holds, bars_of, &|_, _| false)
+    run_horizon_inner(
+        codes,
+        from,
+        to,
+        holds,
+        bars_of,
+        &|_, _| false,
+        &analyze_signals,
+    )
 }
 
 /// Horizon matrix with an entry veto, so the veto can be judged at the holding
@@ -471,9 +479,58 @@ pub fn run_horizon_matrix_with_veto<F>(
 where
     F: Fn(&str) -> Option<Vec<stocknote_review::Bar>>,
 {
-    run_horizon_inner(codes, from, to, holds, bars_of, veto)
+    run_horizon_inner(codes, from, to, holds, bars_of, veto, &analyze_signals)
 }
 
+/// The default signal source: the ported engine, one label per strategy it
+/// fires. Anything else (a pattern test, say) can be plugged into the same
+/// horizon machinery without touching the golden-gated engine.
+pub fn analyze_signals(code: &str, bars: &[stocknote_review::Bar], i: usize) -> Vec<String> {
+    let st = stocknote_review::Stock {
+        code: code.to_string(),
+        name: String::new(),
+        market: String::new(),
+        bars: bars[..=i].to_vec(),
+    };
+    match stocknote_review::analyze(&st, &backtest_cfg()) {
+        Some(row) => row
+            .sig
+            .iter()
+            .map(|k| strategy_label(k).to_string())
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
+/// Human label for a strategy key, shared by the CLI and the JSON payloads.
+pub fn strategy_label(k: &str) -> &'static str {
+    match k {
+        "s1" => "s1 多头排列",
+        "s2" => "s2 回踩MA20",
+        "s3" => "s3 放量突破",
+        _ => "s4 超跌反弹",
+    }
+}
+
+/// Signal source for the horizon test: given a code, its bars and a bar index,
+/// return the labels that fire there.
+type SignalFn<'a> = dyn Fn(&str, &[stocknote_review::Bar], usize) -> Vec<String> + 'a;
+
+/// Midpoint date of a window, so a candidate can be split in half and asked
+/// whether it holds in both — the check that killed every tag before it.
+pub fn midpoint_of(from: &str, to: &str) -> Option<String> {
+    let a = chrono::NaiveDate::parse_from_str(from, "%Y-%m-%d").ok()?;
+    let b = chrono::NaiveDate::parse_from_str(to, "%Y-%m-%d").ok()?;
+    let days = (b - a).num_days();
+    if days < 2 {
+        return None;
+    }
+    let mid = a + chrono::TimeDelta::try_days(days / 2)?;
+    Some(mid.format("%Y-%m-%d").to_string())
+}
+
+/// Horizon test for an arbitrary pattern: same baselines, same fill rules, same
+/// split discipline — only the signal source differs.
 fn run_horizon_inner<F>(
     codes: &[String],
     from: &str,
@@ -481,27 +538,20 @@ fn run_horizon_inner<F>(
     holds: &[usize],
     bars_of: &F,
     veto: &dyn Fn(&str, &str) -> bool,
+    signal_of: &SignalFn<'_>,
 ) -> Vec<HorizonRow>
 where
     F: Fn(&str) -> Option<Vec<stocknote_review::Bar>>,
 {
-    let cfg = backtest_cfg();
     let names = crate::names_map_cached();
     let market_bars = fetch_index_bars(MARKET_PROBE_SYMBOL);
     let market_last = market_bars
         .as_ref()
         .and_then(|b| last_bar_on_or_before(b, to));
 
-    let keys = ["s1", "s2", "s3", "s4"];
-    let label = |k: &str| match k {
-        "s1" => "s1 多头排列",
-        "s2" => "s2 回踩MA20",
-        "s3" => "s3 放量突破",
-        _ => "s4 超跌反弹",
-    };
-
     // (strategy, hold) -> returns ; ("ALL", hold) -> every signal's return.
     let mut buckets: HashMap<(String, usize), Vec<f64>> = HashMap::new();
+    let mut order: Vec<String> = Vec::new();
     let mut baselines: HashMap<usize, Vec<f64>> = HashMap::new();
 
     for code in codes {
@@ -536,16 +586,8 @@ where
             if i + longest >= bars.len() && longest > 1 {
                 // Still allow the shorter horizons to score this bar.
             }
-            let st = stocknote_review::Stock {
-                code: code.clone(),
-                name: String::new(),
-                market: String::new(),
-                bars: bars[..=i].to_vec(),
-            };
-            let Some(row) = stocknote_review::analyze(&st, &cfg) else {
-                continue;
-            };
-            if row.sig.is_empty() {
+            let sigs = signal_of(code, &bars, i);
+            if sigs.is_empty() {
                 continue;
             }
             if veto(code, &bars[i].d) {
@@ -572,13 +614,11 @@ where
                 }
                 let r = net_return_pct(buy, exit.c * (1.0 - SLIPPAGE));
                 buckets.entry(("ALL".to_string(), *h)).or_default().push(r);
-                for k in keys {
-                    if row.sig.contains(&k) {
-                        buckets
-                            .entry((label(k).to_string(), *h))
-                            .or_default()
-                            .push(r);
+                for name in &sigs {
+                    if !order.iter().any(|o| o == name) {
+                        order.push(name.clone());
                     }
+                    buckets.entry((name.clone(), *h)).or_default().push(r);
                 }
             }
         }
@@ -586,7 +626,7 @@ where
 
     let mut out = Vec::new();
     let mut groups: Vec<String> = vec!["ALL".to_string()];
-    groups.extend(keys.iter().map(|k| label(k).to_string()));
+    groups.extend(order.iter().cloned());
     for g in groups {
         for h in holds {
             let Some(rs) = buckets.get(&(g.clone(), *h)) else {
@@ -622,6 +662,51 @@ where
         })
     });
     out
+}
+
+/// A candidate pattern, packaged so the horizon test stays a six-argument call.
+pub struct Pattern<'a> {
+    /// Human label, e.g. "s5 底部放量回踩".
+    pub label: &'a str,
+    /// Judge the pattern this many sessions before the entry bar. Lag 1 is what
+    /// a 14:30 job can do for a pattern that needs the whole market: the local
+    /// warehouse is complete through yesterday, so the scan runs on finished
+    /// bars and today only has to be bought.
+    pub lag: usize,
+    pub fires: &'a dyn Fn(&[stocknote_review::Bar], usize) -> bool,
+}
+
+/// Horizon test for an arbitrary pattern: same baselines, same fill rules, same
+/// split discipline — only the signal source differs.
+pub fn run_pattern_horizons<F>(
+    codes: &[String],
+    from: &str,
+    to: &str,
+    holds: &[usize],
+    bars_of: &F,
+    pattern: &Pattern<'_>,
+) -> Vec<HorizonRow>
+where
+    F: Fn(&str) -> Option<Vec<stocknote_review::Bar>>,
+{
+    let lab = pattern.label.to_string();
+    let lag = pattern.lag;
+    let fires = pattern.fires;
+    run_horizon_inner(
+        codes,
+        from,
+        to,
+        holds,
+        bars_of,
+        &|_, _| false,
+        &|_, bars, i| {
+            if i >= lag && fires(bars, i - lag) {
+                vec![lab.clone()]
+            } else {
+                Vec::new()
+            }
+        },
+    )
 }
 
 /// One strategy's recent form: how it would have done over the last N sessions.

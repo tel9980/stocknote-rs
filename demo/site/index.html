@@ -110,6 +110,7 @@
     <div style="margin:0 0 8px"><button id="btn-tp-export" class="ghost" type="button">导出成交记录 CSV</button> <button id="btn-tp-clear" class="ghost" type="button">清空本机成交记录</button></div>
     <div class="status" style="margin:-4px 0 8px;color:#888">导出后在本机跑 <code>stocknote tailpick-import-fills --file 成交记录_YYYY-MM-DD.csv</code>，把浏览器里的成交价并进数据库，统计/回测/导出就都认它了（重复导入不会重复记账）。</div>
     <div id="tp-black" style="margin:10px 0;padding:8px 10px;background:#fff8e1;border-left:3px solid #f9a825;font-size:13px;display:none"></div>
+    <div id="tp-pattern" style="margin:10px 0;padding:8px 10px;background:#eef4ff;border-left:3px solid #3b6fd4;font-size:13px;display:none"></div>
     <div id="tp-heat" style="margin:10px 0;padding:8px 10px;background:#f3e5f5;border-left:3px solid #8e24aa;font-size:13px;display:none"></div>
     <div style="overflow-x:auto"><table id="tp-picks"><thead><tr><th>编号</th><th>代码</th><th>名称</th><th>板块</th><th>信号价</th><th>评分</th><th>信号</th><th>买入条件</th><th>证伪条件</th><th>状态</th><th>买入价</th><th>卖出价</th><th>盈亏%</th><th>持有</th><th>止损</th><th>建议股数</th><th>复核价</th></tr></thead><tbody></tbody></table></div>
   </div>
@@ -461,6 +462,35 @@ function renderTodo(d){
   box.textContent=parts.join(' ');
   box.style.display=parts.length?'':'none';
 }
+function renderPattern(d){
+  // A different trade from the 尾盘 picks: this one is measured over 20
+  // sessions, so it gets its own box instead of pretending to be a same-day
+  // signal.
+  const box=document.getElementById('tp-pattern');
+  const rows=Array.isArray(d.pattern_picks)?d.pattern_picks:[];
+  box.textContent='';
+  if(!rows.length){ box.style.display='none'; return; }
+  box.style.display='';
+  const head=document.createElement('strong');
+  head.textContent='底部放量回踩（持有 '+rows[0].hold_days+' 个交易日，不是次日卖）：';
+  box.appendChild(head);
+  const ul=document.createElement('div');
+  ul.style.marginTop='4px';
+  rows.forEach(function(r){
+    const line=document.createElement('div');
+    line.textContent=r.code+' '+r.name+'  现价 '+tpNum(r.close)+
+      '　放量日 '+r.surge_date+'（开 '+tpNum(r.surge_open)+'）　回踩 '+tpNum(r.pullback_pct)+'%';
+    line.title='放量日之后缩量回踩到那根阳线的起点附近，且没有跌破它的最低价';
+    ul.appendChild(line);
+  });
+  box.appendChild(ul);
+  const note=document.createElement('div');
+  note.style.marginTop='4px';
+  note.style.color='#555';
+  note.textContent='口径：昨天的日线里出现「底部 + 放量上攻 + 缩量回踩到放量日起点、没破其最低」。全市场回测 2026-06~12 分半两段都比基线强（20 日：+3.6pp / +3.0pp）。';
+  box.appendChild(note);
+}
+
 function renderBlacklist(d){
   // A filter nobody can audit is a filter nobody trusts: say which names the
   // fundamental screen removed, not just that something was removed.
@@ -510,6 +540,7 @@ function renderHeat(d){
 function renderTailpick(d){
   lastTailpick=d;
   renderBlacklist(d);
+  renderPattern(d);
   renderHeat(d);
   renderTodo(d);
   document.getElementById('tp-updated').textContent=tpVal(d.updated);
@@ -578,6 +609,7 @@ function tpReset(msg){
   document.getElementById('tp-data').style.display='none';
   document.getElementById('tp-due').textContent='';
   document.getElementById('tp-black').style.display='none';
+  document.getElementById('tp-pattern').style.display='none';
   document.getElementById('tp-heat').style.display='none';
   document.getElementById('tp-todo').style.display='none';
 }

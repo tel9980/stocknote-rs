@@ -160,6 +160,26 @@ cd "$ROOT"
 run_analysis() {
   cargo run -q -p stocknote-cli -- tailpick --db "$DB" --out /tmp/tailpick.json --force
 }
+# 0) 底部放量回踩要全市场「昨天」的日线，本地仓库里得有。补一次昨天的盘后包：
+#    一个请求、约 3 秒，缺了才跑。失败不阻塞主流程——没有仓库就没有这一块，
+#    而不是让整次发布失败。
+if command -v cargo >/dev/null 2>&1; then
+  YDAY="$(date -d '7 days ago' +%F)"
+  if ! python3 - "$DB" "$YDAY" <<'HASBAR' ; then
+import sqlite3, sys
+db, yday = sys.argv[1], sys.argv[2]
+try:
+    c = sqlite3.connect(db)
+    n = c.execute("select count(*) from daily_bars where date >= ?", (yday,)).fetchone()[0]
+    sys.exit(0 if n > 0 else 1)
+except Exception:
+    sys.exit(1)
+HASBAR
+    cargo run -q -p stocknote-cli -- tdx-sync --db "$DB" --from="$YDAY" --to="$(date +%F)" \
+      || echo "NOTE: 日线仓库没更新上（底部放量回踩这块会是空的）"
+  fi
+fi
+
 run_analysis
 is_stale() {
   python3 - <<'STALECHK'

@@ -134,16 +134,14 @@ fn need<'a>(rest: &'a [String], what: &str) -> Result<&'a str, Box<dyn Error>> {
 /// Even spacing matters: taking the first N codes lands entirely in the
 /// 000/001/002 block, which is one board, not a market.
 fn sample_codes(rest: &[String], default_n: usize) -> Vec<String> {
-    if let Some(list) = rest.iter().find_map(|a| a.strip_prefix("--codes=")) {
+    if let Some(list) = flag_value(rest, "--codes") {
         return list
             .split(',')
             .filter(|x| !x.is_empty())
-            .map(str::to_string)
+            .map(|x| x.to_string())
             .collect();
     }
-    let n: usize = rest
-        .iter()
-        .find_map(|a| a.strip_prefix("--universe="))
+    let n: usize = flag_value(rest, "--universe")
         .and_then(|v| v.parse().ok())
         .unwrap_or(default_n);
     let mut all: Vec<String> = stocknote_tailpick::names_map_cached()
@@ -153,6 +151,35 @@ fn sample_codes(rest: &[String], default_n: usize) -> Vec<String> {
     all.sort();
     let step = std::cmp::max(1, all.len() / n);
     all.into_iter().step_by(step).take(n).collect()
+}
+
+/// Read every series once, for warehouse-backed runs.
+fn warehouse_bars(
+    db: &Database,
+    codes: &[String],
+) -> std::collections::HashMap<String, Vec<stocknote_review::Bar>> {
+    codes
+        .iter()
+        .filter_map(|code| {
+            let rows = db.daily_bars_for(code, "", "").ok()?;
+            if rows.len() < 61 {
+                return None;
+            }
+            Some((
+                code.clone(),
+                rows.iter()
+                    .map(|b| stocknote_review::Bar {
+                        d: b.date.clone(),
+                        o: b.open,
+                        h: b.high,
+                        l: b.low,
+                        c: b.close,
+                        v: b.volume as f64,
+                    })
+                    .collect(),
+            ))
+        })
+        .collect()
 }
 
 /// Split one CSV line, honouring double-quoted fields and "" escapes.
@@ -379,10 +406,8 @@ fn run_with_args(args: Vec<String>) -> R {
         "signal-tags" => {
             use stocknote_signal::{parse_quant_tags, write_quant_tags_note, Cache, Source};
             let (dir, _base, _near, _limit, rest) = signal_opts(tail.iter().cloned());
-            let codes: Vec<String> = rest
-                .iter()
-                .find_map(|a| a.strip_prefix("--codes="))
-                .map(|s| s.split(',').map(str::to_string).collect())
+            let codes: Vec<String> = flag_value(&rest, "--codes")
+                .map(|s| s.split(',').map(|x| x.to_string()).collect())
                 .unwrap_or_default();
             let cache = Cache::new(&dir, Source::Local(dir.clone()));
             let tags = parse_quant_tags(&cache.load("quant-tags.json")?)?;
@@ -420,7 +445,7 @@ fn run_with_args(args: Vec<String>) -> R {
             let run_date = tail
                 .iter()
                 .find_map(|a| a.strip_prefix("--date="))
-                .map(str::to_string)
+                .map(|x| x.to_string())
                 .unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%d").to_string());
             // P0-1/2: pre-read DB so published JSON carries real stats, signal ids
             // and pending-sell reminders; analysis itself stays DB-independent.
@@ -467,10 +492,14 @@ fn run_with_args(args: Vec<String>) -> R {
                 }
             }
             let open_notional = db.tailpick_open_notional().unwrap_or(0.0);
-            let result = stocknote_tailpick::run_analysis_on(
+            let mut result = stocknote_tailpick::run_analysis_on(
                 Some((ids, trades, pending, open_notional)),
                 &run_date,
             );
+            // 底部放量回踩 needs the whole market's finished bars, which only the
+            // local warehouse has at 14:30 — hence the scan here rather than in
+            // the pure analysis.
+            result.pattern_picks = stocknote_tailpick::pattern_picks(&db, 3);
             if !force {
                 let existing = db.list_tailpick_signals()?;
                 if existing.iter().any(|r| r.1 == result.date) {
@@ -542,18 +571,12 @@ fn run_with_args(args: Vec<String>) -> R {
                     "tailpick-backtest needs --codes=A,B, --universe=N or --warehouse".into(),
                 );
             }
-            let from = rest
-                .iter()
-                .find_map(|a| a.strip_prefix("--from="))
-                .unwrap_or("2000-01-01");
-            let to = rest
-                .iter()
-                .find_map(|a| a.strip_prefix("--to="))
-                .unwrap_or("2100-12-31");
+            let from = flag_value(&rest, "--from").unwrap_or("2000-01-01".into());
+            let to = flag_value(&rest, "--to").unwrap_or("2100-12-31".into());
             if rest.iter().any(|a| a == "--grid") {
                 // Sensitivity first: a point estimate nobody stress-tested is a
                 // rumour with decimals.
-                let rows = stocknote_tailpick::run_sensitivity(&codes, from, to);
+                let rows = stocknote_tailpick::run_sensitivity(&codes, &from, &to);
                 println!(
                     "SENSITIVITY codes={} from={} to={}",
                     codes.join(","),
@@ -658,8 +681,8 @@ fn run_with_args(args: Vec<String>) -> R {
             };
             let (res, vetoed) = stocknote_tailpick::run_backtest_with_veto(
                 &codes,
-                from,
-                to,
+                &from,
+                &to,
                 &stocknote_tailpick::backtest_cfg(),
                 &bt_bars_of,
                 &veto,
@@ -704,26 +727,19 @@ fn run_with_args(args: Vec<String>) -> R {
         "flow-sync" => {
             // 主力净流入 and 换手率 are the two inputs the daily-bar warehouse
             // cannot supply, and they are what the last three pipeline tags need.
-            let days: usize = rest
-                .iter()
-                .find_map(|a| a.strip_prefix("--days="))
+            let days: usize = flag_value(&rest, "--days")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(120);
-            let limit: usize = rest
-                .iter()
-                .find_map(|a| a.strip_prefix("--limit="))
+            let limit: usize = flag_value(&rest, "--limit")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0);
-            let sleep_ms: u64 = rest
-                .iter()
-                .find_map(|a| a.strip_prefix("--sleep="))
+            let sleep_ms: u64 = flag_value(&rest, "--sleep")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(200);
             let force = rest.iter().any(|a| a == "--force");
             let mut db = Database::open(&path)?;
             db.ensure_schema()?;
-            let mut codes: Vec<String> = match rest.iter().find_map(|a| a.strip_prefix("--codes="))
-            {
+            let mut codes: Vec<String> = match flag_value(&rest, "--codes") {
                 Some(list) => list
                     .split(',')
                     .map(|c| c.trim().to_string())
@@ -958,6 +974,91 @@ fn run_with_args(args: Vec<String>) -> R {
                 }
             }
         }
+        "tailpick-pattern" => {
+            // A candidate that is not in the ported engine: same measurement
+            // discipline as s1-s4, so it has to earn its place the same way.
+            let db = Database::open(&path)?;
+            db.ensure_schema()?;
+            let mut codes = db.daily_bar_codes(80)?;
+            codes.retain(|x| stocknote_tailpick::is_tradable_board(x));
+            if let Some(n) = flag_value(&rest, "--universe").and_then(|v| v.parse::<usize>().ok()) {
+                let step = std::cmp::max(1, codes.len() / n);
+                codes = codes.into_iter().step_by(step).take(n).collect();
+            }
+            if codes.is_empty() {
+                return Err("tailpick-pattern needs a synced warehouse (tdx-sync)".into());
+            }
+            let from = flag_value(&rest, "--from").unwrap_or_else(|| "2000-01-01".into());
+            let to = flag_value(&rest, "--to").unwrap_or_else(|| "2100-12-31".into());
+            let holds: Vec<usize> = flag_value(&rest, "--hold")
+                .map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect())
+                .unwrap_or_else(|| vec![5, 10]);
+            let cfg = stocknote_tailpick::BottomPullback {
+                near_low: flag_value(&rest, "--near-low")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(1.10),
+                surge_mult: flag_value(&rest, "--surge-mult")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(2.0),
+                pullback_tol: flag_value(&rest, "--pullback-tol")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0.03),
+                ..Default::default()
+            };
+            let bars_map = warehouse_bars(&db, &codes);
+            let bars_of =
+                |code: &str| -> Option<Vec<stocknote_review::Bar>> { bars_map.get(code).cloned() };
+            let pat_lag: usize = flag_value(&rest, "--lag")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            let label = "s5 底部放量回踩";
+            let fires = |bars: &[stocknote_review::Bar], i: usize| -> bool {
+                stocknote_tailpick::bottom_volume_pullback(bars, i, &cfg)
+            };
+            let pattern = stocknote_tailpick::Pattern {
+                label,
+                lag: pat_lag,
+                fires: &fires,
+            };
+            println!(
+                "PATTERN {} codes={} from={} to={} holds={:?} near_low={:.2} surge_mult={:.1} pullback_tol={:.3}",
+                label,
+                codes.len(),
+                from,
+                to,
+                holds,
+                cfg.near_low,
+                cfg.surge_mult,
+                cfg.pullback_tol
+            );
+            let mut windows: Vec<(String, String, String)> =
+                vec![("全窗口".into(), from.clone(), to.clone())];
+            if rest.iter().any(|a| a == "--split") {
+                if let Some(mid) = stocknote_tailpick::midpoint_of(&from, &to) {
+                    windows = vec![
+                        ("前半".into(), from.clone(), mid.clone()),
+                        ("后半".into(), mid, to.clone()),
+                    ];
+                }
+            }
+            for (name, wf, wt) in &windows {
+                let rows = stocknote_tailpick::run_pattern_horizons(
+                    &codes, wf, wt, &holds, &bars_of, &pattern,
+                );
+                for r in rows.iter().filter(|r| r.strategy == label) {
+                    println!(
+                        "  {} hold={} 笔数={} 胜率={:.1}% 均值={:+.3}% 基线={:+.3}% 相对={:+.3}pp",
+                        name,
+                        r.hold_days,
+                        r.trades,
+                        r.win_rate,
+                        r.avg_return,
+                        r.baseline_avg,
+                        r.edge_vs_baseline
+                    );
+                }
+            }
+        }
         "tailpick-horizons" => {
             // The picker sells tomorrow because that is what the strategy is
             // assumed to do, not because it was tested. Hold the signal fixed
@@ -988,17 +1089,9 @@ fn run_with_args(args: Vec<String>) -> R {
                     "tailpick-horizons needs --codes=A,B, --universe=N or --warehouse".into(),
                 );
             }
-            let from = rest
-                .iter()
-                .find_map(|a| a.strip_prefix("--from="))
-                .unwrap_or("2000-01-01");
-            let to = rest
-                .iter()
-                .find_map(|a| a.strip_prefix("--to="))
-                .unwrap_or("2100-12-31");
-            let holds: Vec<usize> = rest
-                .iter()
-                .find_map(|a| a.strip_prefix("--hold="))
+            let from = flag_value(&rest, "--from").unwrap_or("2000-01-01".into());
+            let to = flag_value(&rest, "--to").unwrap_or("2100-12-31".into());
+            let holds: Vec<usize> = flag_value(&rest, "--hold")
                 .map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect())
                 .unwrap_or_else(|| vec![1, 3, 5, 10]);
 
@@ -1065,14 +1158,14 @@ fn run_with_args(args: Vec<String>) -> R {
             let rows = if hz_veto {
                 stocknote_tailpick::run_horizon_matrix_with_veto(
                     &codes,
-                    from,
-                    to,
+                    &from,
+                    &to,
                     &holds,
                     &hz_bars_of,
                     &hz_veto_fn,
                 )
             } else {
-                stocknote_tailpick::run_horizon_matrix_with(&codes, from, to, &holds, &hz_bars_of)
+                stocknote_tailpick::run_horizon_matrix_with(&codes, &from, &to, &holds, &hz_bars_of)
             };
             println!(
                 "HORIZON-MATRIX codes={} from={} to={} holds={:?}",
@@ -1096,10 +1189,8 @@ fn run_with_args(args: Vec<String>) -> R {
         "tailpick-halt" => {
             // A kill switch has to be usable in ten seconds, at 14:29, by
             // someone who is not sure what is wrong. So: one file, no state.
-            let reason = rest
-                .iter()
-                .find_map(|a| a.strip_prefix("--reason="))
-                .unwrap_or("手动暂停")
+            let reason = flag_value(&rest, "--reason")
+                .unwrap_or("手动暂停".into())
                 .to_string();
             let path = stocknote_tailpick::halt_path();
             if let Some(dir) = path.parent() {
@@ -1133,7 +1224,7 @@ fn run_with_args(args: Vec<String>) -> R {
             }
             let arg = |name: &str| -> Option<String> {
                 rest.iter()
-                    .find_map(|a| a.strip_prefix(&format!("{name}=")).map(str::to_string))
+                    .find_map(|a| a.strip_prefix(&format!("{name}=")).map(|x| x.to_string()))
             };
             let today = chrono::Local::now().format("%Y-%m-%d").to_string();
             let from = arg("--from").unwrap_or_else(|| "2026-01-01".to_string());
@@ -1165,20 +1256,14 @@ fn run_with_args(args: Vec<String>) -> R {
             if codes.is_empty() {
                 return Err("tailpick-heat needs --codes=A,B or --universe=N".into());
             }
-            let lookback: usize = rest
-                .iter()
-                .find_map(|a| a.strip_prefix("--lookback="))
+            let lookback: usize = flag_value(&rest, "--lookback")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(20);
-            let hold: usize = rest
-                .iter()
-                .find_map(|a| a.strip_prefix("--hold="))
+            let hold: usize = flag_value(&rest, "--hold")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(5);
-            let end = rest
-                .iter()
-                .find_map(|a| a.strip_prefix("--to="))
-                .map(str::to_string)
+            let end = flag_value(&rest, "--to")
+                .map(|x| x.to_string())
                 .unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%d").to_string());
 
             let rows = stocknote_tailpick::run_strategy_heat(&codes, &end, lookback, hold);
@@ -1200,7 +1285,7 @@ fn run_with_args(args: Vec<String>) -> R {
                 );
             }
             println!("  → {verdict}");
-            if let Some(out) = rest.iter().find_map(|a| a.strip_prefix("--out=")) {
+            if let Some(out) = flag_value(&rest, "--out") {
                 let payload = serde_json::json!({
                     "end": end,
                     "lookback": lookback,
@@ -1208,7 +1293,7 @@ fn run_with_args(args: Vec<String>) -> R {
                     "verdict": verdict,
                     "rows": rows,
                 });
-                std::fs::write(out, serde_json::to_string_pretty(&payload)?)?;
+                std::fs::write(&out, serde_json::to_string_pretty(&payload)?)?;
                 println!("wrote {out}");
             }
         }
@@ -1223,16 +1308,12 @@ fn run_with_args(args: Vec<String>) -> R {
                 return Err("side must be buy or sell".into());
             }
             let price: f64 = rest.get(2).ok_or("missing price")?.parse()?;
-            let shares: f64 = rest
-                .iter()
-                .find_map(|a| a.strip_prefix("--shares="))
+            let shares: f64 = flag_value(&rest, "--shares")
                 .map(|s| s.parse())
                 .transpose()?
                 .unwrap_or(0.0);
-            let date = rest
-                .iter()
-                .find_map(|a| a.strip_prefix("--date="))
-                .map(str::to_string)
+            let date = flag_value(&rest, "--date")
+                .map(|x| x.to_string())
                 .unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%d").to_string());
             let db = Database::open(&path)?;
             db.ensure_schema()?;
@@ -1306,10 +1387,8 @@ fn run_with_args(args: Vec<String>) -> R {
             }
         }
         "tailpick-show" => {
-            let period = rest
-                .iter()
-                .find_map(|a| a.strip_prefix("--period="))
-                .unwrap_or("all")
+            let period = flag_value(&rest, "--period")
+                .unwrap_or("all".into())
                 .to_string();
             let db = Database::open(&path)?;
             db.ensure_schema()?;
@@ -1483,9 +1562,7 @@ fn run_with_args(args: Vec<String>) -> R {
             // consistent for a WAL database.
             let db = Database::open(&path)?;
             db.ensure_schema()?;
-            let out = rest
-                .iter()
-                .find_map(|a| a.strip_prefix("--out="))
+            let out = flag_value(&rest, "--out")
                 .map(std::path::PathBuf::from)
                 .or_else(|| {
                     rest.iter()
@@ -1508,14 +1585,8 @@ fn run_with_args(args: Vec<String>) -> R {
         "tdx-sync" => {
             // One ZIP per trading day carries the whole market's daily bars, which
             // is how a backtest stops being a 150-name sample of 5400.
-            let from = rest
-                .iter()
-                .find_map(|a| a.strip_prefix("--from="))
-                .map(|v| v.to_string());
-            let to = rest
-                .iter()
-                .find_map(|a| a.strip_prefix("--to="))
-                .map(|v| v.to_string());
+            let from = flag_value(&rest, "--from").map(|v| v.to_string());
+            let to = flag_value(&rest, "--to").map(|v| v.to_string());
             let force = rest.iter().any(|a| a == "--force");
             let today = stocknote_tailpick::today_iso();
             let from = from.unwrap_or_else(|| today.clone());
@@ -1557,14 +1628,10 @@ fn run_with_args(args: Vec<String>) -> R {
             // tonight, or a lock-up expiring tomorrow. Published as
             // blacklist.json so the page can show what was vetoed.
             let today = stocknote_tailpick::today_iso();
-            let days = rest
-                .iter()
-                .find_map(|a| a.strip_prefix("--days="))
+            let days = flag_value(&rest, "--days")
                 .and_then(|v| v.parse::<i64>().ok())
                 .unwrap_or(stocknote_tailpick::blacklist::UNLOCK_LOOKAHEAD_DAYS);
-            let out = rest
-                .iter()
-                .find_map(|a| a.strip_prefix("--out="))
+            let out = flag_value(&rest, "--out")
                 .map(std::path::PathBuf::from)
                 .or_else(|| {
                     rest.iter()
@@ -1636,15 +1703,10 @@ fn run_with_args(args: Vec<String>) -> R {
             // P3-1 / P3-2: get the signals out of SQLite in a shape a human can
             // act on — a CSV for order entry, or ledger-shaped JSON that can be
             // reviewed and merged into the public 台账 by hand.
-            let format = rest
-                .iter()
-                .find_map(|a| a.strip_prefix("--format="))
-                .unwrap_or("csv")
+            let format = flag_value(&rest, "--format")
+                .unwrap_or("csv".into())
                 .to_string();
-            let out = rest
-                .iter()
-                .find_map(|a| a.strip_prefix("--out="))
-                .map(str::to_string);
+            let out = flag_value(&rest, "--out").map(|x| x.to_string());
             let db = Database::open(&path)?;
             db.ensure_schema()?;
             let signals = db.list_tailpick_signals()?;
@@ -1753,10 +1815,8 @@ fn run_with_args(args: Vec<String>) -> R {
             // P2-9: the page keeps fills in localStorage (no server, no token),
             // so its export is the only bridge into the real book. Importing it
             // keeps one source of truth — SQLite — for stats, settle and export.
-            let file = rest
-                .iter()
-                .find_map(|a| a.strip_prefix("--file="))
-                .map(str::to_string)
+            let file = flag_value(&rest, "--file")
+                .map(|x| x.to_string())
                 .or_else(|| {
                     rest.iter()
                         .position(|a| a == "--file")

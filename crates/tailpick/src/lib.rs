@@ -10,6 +10,7 @@ pub mod blacklist;
 pub mod flow;
 mod kline;
 mod net;
+mod patterns;
 mod regime;
 mod tags;
 
@@ -18,6 +19,7 @@ pub use blacklist::{BlackEntry, Blacklist};
 pub use flow::{fetch_float_shares, fetch_flow, FlowRow, HIGH_TURNOVER_PCT, MAIN_FLOW_THRESHOLD};
 pub use kline::*;
 pub use net::*;
+pub use patterns::*;
 pub use regime::*;
 pub use tags::*;
 
@@ -525,6 +527,11 @@ pub struct TailpickOutput {
     /// Reported, not hidden: a filter nobody can audit is a filter nobody trusts.
     #[serde(default)]
     pub blacklisted: Vec<BlackEntry>,
+    /// 底部放量回踩 candidates off the finished session. A separate list on
+    /// purpose: it is a 20-session hold, not a 尾盘 next-day trade, and mixing
+    /// the two would make the page lie about what it is showing.
+    #[serde(default)]
+    pub pattern_picks: Vec<PatternPick>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1588,6 +1595,9 @@ pub fn run_analysis_on(extra: Option<AnalysisExtras>, date: &str) -> TailpickOut
         // "local" breadth is same-day pipeline data: not stale, but not live.
         pending_sells: extra.as_ref().map(|e| e.2.clone()).unwrap_or_default(),
         blacklisted,
+        // Filled by the CLI, which owns the DB handle: the analysis itself is
+        // pure so the golden gate and the backtests can call it without a file.
+        pattern_picks: Vec::new(),
     }
 }
 

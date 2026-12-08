@@ -124,7 +124,16 @@ check(
   check('page reads health.json', /health\.json/.test(html) && /healthNote/.test(html));
   check('health note has its own timeout', /fetchJson\(u,4000\)/.test(html));
   // The browser export is the input surface; the CLI importer is the sink.
-  check('page documents the fills import command', /tailpick-import-fills --file/.test(html));
+  check('pattern picks get their own block',
+  html.includes('id="tp-pattern"') && html.includes('function renderPattern'),
+  'a 20-session hold must not look like a next-day pick');
+check('pattern block states the holding period',
+  /持有 '\+rows\[0\]\.hold_days\+' 个交易日/.test(html),
+  'the reader has to know it is not a next-day sell');
+check('pattern block is reset between loads',
+  /tp-pattern'\)\.style\.display='none'/.test(html),
+  'stale candidates must not survive a reload');
+check('page documents the fills import command', /tailpick-import-fills --file/.test(html));
 
   // 14:55 re-price: a separate artefact that must never block the page, and
   // must never be shown for a different trading day.
