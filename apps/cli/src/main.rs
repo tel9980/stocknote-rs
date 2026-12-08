@@ -767,6 +767,11 @@ fn run_with_args(args: Vec<String>) -> R {
             let flow_of = |code: &str| -> Vec<(String, f64, Option<f64>)> {
                 flow_map.get(code).cloned().unwrap_or_default()
             };
+            // Lag 1 = tag today with yesterday's flow, which is all you know at
+            // 14:30; lag 0 is the post-close view.
+            let flow_lag: usize = flag_value(&rest, "--flow-lag")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
             let from = flag_value(&rest, "--from").unwrap_or_else(|| "2000-01-01".into());
             let to = flag_value(&rest, "--to").unwrap_or_else(|| "2100-12-31".into());
             let holds: Vec<usize> = flag_value(&rest, "--hold")
@@ -794,8 +799,8 @@ fn run_with_args(args: Vec<String>) -> R {
             }
             for hold in holds.iter().copied() {
                 let rows = if use_flow {
-                    stocknote_tailpick::tag_backtest_flow(
-                        &codes, &from, &to, hold, &bars_of, &flow_of,
+                    stocknote_tailpick::tag_backtest_flow_lagged(
+                        &codes, &from, &to, hold, &bars_of, &flow_of, flow_lag,
                     )
                 } else {
                     stocknote_tailpick::tag_backtest_with(&codes, &from, &to, hold, &bars_of)
@@ -810,7 +815,16 @@ fn run_with_args(args: Vec<String>) -> R {
                 }
             }
             let last = holds.last().copied().unwrap_or(1);
-            let rows = stocknote_tailpick::tag_backtest(&codes, &from, &to, last);
+            // Must go through the same bar source: the network version would
+            // refetch every series one HTTP request at a time, which on a
+            // warehouse run means 4590 requests nobody asked for.
+            let rows = if use_flow {
+                stocknote_tailpick::tag_backtest_flow_lagged(
+                    &codes, &from, &to, last, &bars_of, &flow_of, flow_lag,
+                )
+            } else {
+                stocknote_tailpick::tag_backtest_with(&codes, &from, &to, last, &bars_of)
+            };
             println!("  {}", stocknote_tailpick::tag_verdict(&rows));
 
             if rest.iter().any(|a| a == "--split") {
@@ -818,8 +832,8 @@ fn run_with_args(args: Vec<String>) -> R {
                 // Halving the window is the cheapest way to find out.
                 for hold in holds.iter().copied() {
                     let parts = if use_flow {
-                        stocknote_tailpick::tag_split_flow(
-                            &codes, &from, &to, hold, &bars_of, &flow_of,
+                        stocknote_tailpick::tag_split_flow_lagged(
+                            &codes, &from, &to, hold, &bars_of, &flow_of, flow_lag,
                         )
                     } else {
                         stocknote_tailpick::tag_split_with(&codes, &from, &to, hold, &bars_of)

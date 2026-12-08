@@ -404,6 +404,26 @@ where
     F: Fn(&str) -> Option<Vec<stocknote_review::Bar>>,
     G: Fn(&str) -> Vec<(String, f64, Option<f64>)>,
 {
+    tag_backtest_flow_lagged(codes, from, to, hold_days, bars_of, flow_of, 0)
+}
+
+/// Same test, but tagging day `i` with the flow of the `lag`-th previous
+/// trading day. Lag 1 answers the only question that matters for a 14:30
+/// decision: is yesterday's flow still informative today? Same-day flow is
+/// only known after the close.
+pub fn tag_backtest_flow_lagged<F, G>(
+    codes: &[String],
+    from: &str,
+    to: &str,
+    hold_days: usize,
+    bars_of: &F,
+    flow_of: &G,
+    lag: usize,
+) -> Vec<TagStat>
+where
+    F: Fn(&str) -> Option<Vec<stocknote_review::Bar>>,
+    G: Fn(&str) -> Vec<(String, f64, Option<f64>)>,
+{
     let mut per_tag: std::collections::HashMap<&'static str, Vec<f64>> =
         std::collections::HashMap::new();
     let mut baseline: Vec<f64> = Vec::new();
@@ -422,7 +442,10 @@ where
             if exit.d.as_str() < from || exit.d.as_str() > to {
                 continue;
             }
-            let Some(&(main, turn)) = flow.get(&bars[i].d) else {
+            if i < lag {
+                continue;
+            }
+            let Some(&(main, turn)) = flow.get(&bars[i - lag].d) else {
                 continue;
             };
             let buy = bars[i].c * (1.0 + SLIPPAGE);
@@ -453,11 +476,29 @@ where
     F: Fn(&str) -> Option<Vec<stocknote_review::Bar>>,
     G: Fn(&str) -> Vec<(String, f64, Option<f64>)>,
 {
+    tag_split_flow_lagged(codes, from, to, hold_days, bars_of, flow_of, 0)
+}
+
+/// [`tag_split_flow`] with a flow lag, so the halves are tested on the same
+/// information a 14:30 decision would have had.
+pub fn tag_split_flow_lagged<F, G>(
+    codes: &[String],
+    from: &str,
+    to: &str,
+    hold_days: usize,
+    bars_of: &F,
+    flow_of: &G,
+    lag: usize,
+) -> Vec<SplitStat>
+where
+    F: Fn(&str) -> Option<Vec<stocknote_review::Bar>>,
+    G: Fn(&str) -> Vec<(String, f64, Option<f64>)>,
+{
     let Some(mid) = midpoint(from, to) else {
         return Vec::new();
     };
-    let first = tag_backtest_flow(codes, from, &mid, hold_days, bars_of, flow_of);
-    let second = tag_backtest_flow(codes, &mid, to, hold_days, bars_of, flow_of);
+    let first = tag_backtest_flow_lagged(codes, from, &mid, hold_days, bars_of, flow_of, lag);
+    let second = tag_backtest_flow_lagged(codes, &mid, to, hold_days, bars_of, flow_of, lag);
     let by_tag: std::collections::HashMap<&str, &TagStat> =
         second.iter().map(|s| (s.tag.as_str(), s)).collect();
     first

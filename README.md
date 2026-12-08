@@ -144,7 +144,7 @@ stocknote serve --db /tmp/demo.db --port 8765
 
 所有 `/api/*` 在设置 token 后需带 `X-StockNote-Token` 头。
 
-## 数据库 schema（v15，9 表 + tailpick 3 表）
+## 数据库 schema（v15，10 表 + tailpick 3 表）
 
 `tailpick_signals`（date+code 唯一，信号/闸门/止损规则/status）、`tailpick_fills`（signal_id→side/price/shares/date）与 `tailpick_settles`（signal_id 主键 → settle_date/open/high/low/close/pnl_pct）独立追加，不影响 stock_notes 老库兼容。
 
@@ -157,6 +157,8 @@ stocknote serve --db /tmp/demo.db --port 8765
 | `stock_trades` | id | stock_id、price/shares(TEXT)、trade/close_date、开平仓字段 |
 | `message_items` | id | 条件触发消息 |
 | `note_assets` | id | 笔记内资产记录 |
+| `daily_bars` | code+date | 全市场日线仓库（来自通达信盘后包） |
+| `fund_flow` | code+date | 主力净流入（元）、换手率（%，缺数据为 NULL） |
 
 约束：所有原本 TEXT 的价格/市值/PE/PB 字段保持 `Option<String>`（不转 f64，避免读老库时数值漂移）；bool 为 INTEGER 0/1；DateTime 为 INTEGER ms 或 DATETIME 文本。`ensure_schema()` 每次打开都跑 `IF NOT EXISTS`，可安全补齐老库缺的表；`user_version` 升至 14。
 
@@ -172,6 +174,10 @@ stocknote serve --db /tmp/demo.db --port 8765
 - `db`：schema 幂等迁移、老库 v8 兼容、事务化批量改价、WAL + busy_timeout（web/定时任务/CLI 并发写不锁死）、成交合法性校验。
 - `web`：本地 HTTP 壳（读超时 30s、API token、写接口、XSS 安全渲染）。
 - `wasm`：浏览器引擎，报告日期从数据推导，缺省不再回退固定常量。
+- `tdx`：盘后包解析（.cod 名称 + .md1 数值，小端 f64）、按市场过滤代码、截断下限、404 视为非交易日。
+- `flow`：东财/新浪两种资金流载荷解析、secid 分市场、流通股本从市值/现价推导、换手率取第 61 字段。
+
+合计 **116 个测试**（`cargo test --workspace`）。
 
 ## 路线
 
@@ -366,6 +372,59 @@ stocknote tailpick-tags --db data/tailpick.db --warehouse --from 2026-09-01 --to
 ```
 
 一轮全市场检验在 release 构建下约 10 分钟（SQLite 里 70 万行、4590 条序列）。
+
+## 三个「日线里没有」的标签，补上数据之后（2026-09-01 ~ 12-04，4590 只）
+
+Signal 管线有 8 个量化标签，其中 5 个能从日线重算，另外 3 个此前**一个数字都没有**——因为日线里没有资金流，也没有流通股本：
+
+| 标签 | 定义 | 缺什么 |
+|---|---|---|
+| 主力大买 | 当日主力净流入 ≥ 5000 万元 | 分档资金流 |
+| 资金流出 | 当日主力净流出超过 5000 万元 | 分档资金流 |
+| 高换手 | 当日换手率超过 20% | 流通股本 |
+
+补数据的方式（`stocknote flow-sync`）：
+
+- **主力净流入**取东财 `push2his .../fflow/daykline`，备用新浪 `MoneyFlow.ssl_qsfx_zjlrqs`。两个源都要，因为东财的 push2 系主机对大陆住宅 IP 会间歇性 `HTTP 000`——这不是代码问题，是它不给你。
+- **换手率 = 当日成交量 / 流通股本**。东财那条带历史换手率的 kline 端点正好是被拒的那个，所以换手率是**算出来的**：成交量来自本地日线仓库（股），流通股本取腾讯行情快照的 `流通市值 / 现价`。快照会随送转/解禁漂移，所以只在短窗口用。
+- 结果：**4590 只 × 150 天 = 687,921 行**，零失败。
+
+### 同一天的钱（收盘后视角，lag 0）
+
+基线：hold=5 **-1.360%/笔**，hold=10 **-2.795%/笔**。
+
+| 标签 | hold=5 笔数 | hold=5 均值 | 相对基线 | hold=10 均值 | 相对基线 |
+|---|---|---|---|---|---|
+| 主力大买 | 21,997 | -1.780% | -0.419pp | -4.508% | -1.713pp |
+| 资金流出 | 18,153 | -2.803% | **-1.443pp** | -4.470% | **-1.675pp** |
+| 高换手 | 2,587 | -4.684% | **-3.324pp** | -8.147% | **-5.352pp** |
+
+### 昨天买、今天看（14:30 真正知道的信息，lag 1）
+
+用**前一天**的资金流给今天打标签——这才是 14:30 做决定时手上有的东西：
+
+| 标签 | hold=5 均值 | 相对基线 | hold=10 均值 | 相对基线 | 分半（hold=5） |
+|---|---|---|---|---|---|
+| 主力大买 | -2.248% | -0.888pp | -4.785% | -1.990pp | -2.400 / -2.116 一致 |
+| 资金流出 | -2.435% | -1.075pp | -3.936% | -1.141pp | -2.504 / -2.365 一致 |
+| 高换手 | -4.407% | **-3.047pp** | -7.466% | **-4.671pp** | -4.727 / -4.172 一致 |
+
+### 结论：三个都不能当买入信号，但两个可以当「别买」的过滤器
+
+- **作为买入信号，三个全部失败**：没有一个在绝对收益或相对基线上为正，lag 0 和 lag 1 都一样。这批标签到此为止，8 个标签全部检验完毕，**没有一个是正边际**。
+- **但它们是稳定的反向指标**：分半之后三个标签在两半里**符号一致、量级接近**（不像「阶段回调」那样翻转）。高换手昨天超过 20% 的票，未来 5 天比随便买差 3.0pp、10 天差 4.7pp——这个差距在 2,500 笔样本上稳定，两半分别是 -4.7 / -4.2。
+- 换句话说：**「换手率爆掉」和「主力大额流出」不是买点，是避开点**。这和直觉一致（追高换手 = 接盘），但之前只是直觉，现在有 2 万笔数据。
+- 还没做的一步：把这个否决条件接进选股器本身（`pick_stocks`），量一下「加了否决之后，原来的 3 只票会变成什么」。这需要把资金流接进 `run_backtest` 的候选循环，属于产品改动，单独做。
+
+复现：
+
+```
+stocknote flow-sync --db data/tailpick.db --days=150        # 约 80 分钟，可中断续跑
+stocknote tailpick-tags --db data/tailpick.db --warehouse --flow --from=2026-09-01 --to=2026-12-04 --hold=5,10 --split
+stocknote tailpick-tags --db data/tailpick.db --warehouse --flow --flow-lag=1 --from=2026-09-01 --to=2026-12-04 --hold=5,10 --split
+```
+
+一轮全市场资金流检验在 release 构建下 **4 秒**（数据在 SQLite 里）。
 
 ## 策略温度是上下文，不是过滤器（已回测证伪）
 
