@@ -514,16 +514,34 @@ fn run_with_args(args: Vec<String>) -> R {
             );
         }
         "tailpick-backtest" => {
-            let codes = rest
-                .iter()
-                .find_map(|a| a.strip_prefix("--codes="))
-                .map(|s| {
-                    s.split(',')
-                        .filter(|x| !x.is_empty())
-                        .map(str::to_string)
-                        .collect::<Vec<_>>()
-                })
-                .ok_or("tailpick-backtest requires --codes=600000,000001")?;
+            // Same code selection as the tag tests: an explicit list, an evenly
+            // spaced --universe sample, or the whole local warehouse.
+            let bt_warehouse = rest.iter().any(|a| a == "--warehouse");
+            let bt_db = if bt_warehouse {
+                let db = Database::open(&path)?;
+                db.ensure_schema()?;
+                Some(db)
+            } else {
+                None
+            };
+            let codes: Vec<String> = if let Some(db) = &bt_db {
+                let mut c = db.daily_bar_codes(80)?;
+                c.retain(|x| stocknote_tailpick::is_tradable_board(x));
+                if let Some(n) =
+                    flag_value(&rest, "--universe").and_then(|v| v.parse::<usize>().ok())
+                {
+                    let step = std::cmp::max(1, c.len() / n);
+                    c = c.into_iter().step_by(step).take(n).collect();
+                }
+                c
+            } else {
+                sample_codes(&rest, 80)
+            };
+            if codes.is_empty() {
+                return Err(
+                    "tailpick-backtest needs --codes=A,B, --universe=N or --warehouse".into(),
+                );
+            }
             let from = rest
                 .iter()
                 .find_map(|a| a.strip_prefix("--from="))
@@ -567,7 +585,85 @@ fn run_with_args(args: Vec<String>) -> R {
                 }
                 return Ok(());
             }
-            let res = stocknote_tailpick::run_backtest(&codes, from, to);
+            // `--flow-veto` refuses entries whose *previous* session already
+            // showed heavy main-capital outflow or blown-out turnover. Previous,
+            // not same day: at 14:30 that is the only flow you can know.
+            let use_veto = rest
+                .iter()
+                .any(|a| a == "--flow-veto" || a == "--flow-veto-only");
+            let flow_map: std::collections::HashMap<String, Vec<(String, f64, Option<f64>)>> =
+                if use_veto {
+                    let db = Database::open(&path)?;
+                    db.ensure_schema()?;
+                    codes
+                        .iter()
+                        .map(|c| (c.clone(), db.fund_flow_for(c).unwrap_or_default()))
+                        .filter(|(_, rows)| !rows.is_empty())
+                        .collect()
+                } else {
+                    std::collections::HashMap::new()
+                };
+            let warehouse_bars: std::collections::HashMap<String, Vec<stocknote_review::Bar>> =
+                match &bt_db {
+                    Some(db) => codes
+                        .iter()
+                        .filter_map(|code| {
+                            let rows = db.daily_bars_for(code, "", "").ok()?;
+                            if rows.len() < 61 {
+                                return None;
+                            }
+                            Some((
+                                code.clone(),
+                                rows.iter()
+                                    .map(|b| stocknote_review::Bar {
+                                        d: b.date.clone(),
+                                        o: b.open,
+                                        h: b.high,
+                                        l: b.low,
+                                        c: b.close,
+                                        v: b.volume as f64,
+                                    })
+                                    .collect(),
+                            ))
+                        })
+                        .collect(),
+                    None => std::collections::HashMap::new(),
+                };
+            let bt_bars_of = |code: &str| -> Option<Vec<stocknote_review::Bar>> {
+                match &bt_db {
+                    Some(_) => warehouse_bars.get(code).cloned(),
+                    None => stocknote_tailpick::fetch_stock_bars_adjusted(
+                        code,
+                        stocknote_tailpick::Adjust::Hfq,
+                    ),
+                }
+            };
+            // `--flow-veto-only` keeps only the vetoed signals, so the rejected
+            // subset can be scored on its own instead of inferred from a delta.
+            let veto_invert = rest.iter().any(|a| a == "--flow-veto-only");
+            let veto = |code: &str, date: &str| -> bool {
+                let Some(rows) = flow_map.get(code) else {
+                    return false;
+                };
+                // Flow rows are ascending by date; the last one strictly before
+                // the signal day is "yesterday" as far as a 14:30 decision knows.
+                match rows.iter().rev().find(|r| r.0.as_str() < date) {
+                    Some((_, main, turn)) => {
+                        let hit = *main <= -stocknote_tailpick::MAIN_FLOW_THRESHOLD
+                            || turn.is_some_and(|t| t >= stocknote_tailpick::HIGH_TURNOVER_PCT);
+                        hit != veto_invert
+                    }
+                    None => false,
+                }
+            };
+            let (res, vetoed) = stocknote_tailpick::run_backtest_with_veto(
+                &codes,
+                from,
+                to,
+                &stocknote_tailpick::backtest_cfg(),
+                &bt_bars_of,
+                &veto,
+            );
             println!("BACKTEST codes={} from={} to={} trades={} wins={} losses={} win_rate={:.1}% profit_factor={:.2} avg_return={:+.2}% max_drawdown={:.2}%",
                 res.codes.join(","), res.from, res.to, res.stats.trades, res.stats.wins, res.stats.losses,
                 res.stats.win_rate, res.stats.profit_factor, res.stats.avg_return, res.max_drawdown_pct);
@@ -576,6 +672,14 @@ fn run_with_args(args: Vec<String>) -> R {
                 stocknote_tailpick::SLIPPAGE * 100.0,
                 res.skipped_unfillable
             );
+            if use_veto {
+                println!(
+                    "  flow veto: {} 个信号被拒（前一日主力净流出 >= {:.0} 万 或 换手率 >= {:.0}%）",
+                    vetoed,
+                    stocknote_tailpick::MAIN_FLOW_THRESHOLD / 1.0e4,
+                    stocknote_tailpick::HIGH_TURNOVER_PCT
+                );
+            }
             if res.by_strategy.is_empty() {
                 println!("  by_strategy: 无成交");
             } else {
@@ -858,9 +962,31 @@ fn run_with_args(args: Vec<String>) -> R {
             // The picker sells tomorrow because that is what the strategy is
             // assumed to do, not because it was tested. Hold the signal fixed
             // and move only the exit.
-            let codes = sample_codes(&rest, 80);
+            let hz_warehouse = rest.iter().any(|a| a == "--warehouse");
+            let hz_db = if hz_warehouse {
+                let db = Database::open(&path)?;
+                db.ensure_schema()?;
+                Some(db)
+            } else {
+                None
+            };
+            let codes: Vec<String> = if let Some(db) = &hz_db {
+                let mut c = db.daily_bar_codes(80)?;
+                c.retain(|x| stocknote_tailpick::is_tradable_board(x));
+                if let Some(n) =
+                    flag_value(&rest, "--universe").and_then(|v| v.parse::<usize>().ok())
+                {
+                    let step = std::cmp::max(1, c.len() / n);
+                    c = c.into_iter().step_by(step).take(n).collect();
+                }
+                c
+            } else {
+                sample_codes(&rest, 80)
+            };
             if codes.is_empty() {
-                return Err("tailpick-horizons needs --codes=A,B or --universe=N".into());
+                return Err(
+                    "tailpick-horizons needs --codes=A,B, --universe=N or --warehouse".into(),
+                );
             }
             let from = rest
                 .iter()
@@ -876,7 +1002,78 @@ fn run_with_args(args: Vec<String>) -> R {
                 .map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect())
                 .unwrap_or_else(|| vec![1, 3, 5, 10]);
 
-            let rows = stocknote_tailpick::run_horizon_matrix(&codes, from, to, &holds);
+            let hz_veto = rest.iter().any(|a| a == "--flow-veto");
+            let hz_bars: std::collections::HashMap<String, Vec<stocknote_review::Bar>> =
+                match &hz_db {
+                    Some(db) => codes
+                        .iter()
+                        .filter_map(|code| {
+                            let rows = db.daily_bars_for(code, "", "").ok()?;
+                            if rows.len() < 61 {
+                                return None;
+                            }
+                            Some((
+                                code.clone(),
+                                rows.iter()
+                                    .map(|b| stocknote_review::Bar {
+                                        d: b.date.clone(),
+                                        o: b.open,
+                                        h: b.high,
+                                        l: b.low,
+                                        c: b.close,
+                                        v: b.volume as f64,
+                                    })
+                                    .collect(),
+                            ))
+                        })
+                        .collect(),
+                    None => std::collections::HashMap::new(),
+                };
+            let hz_bars_of = |code: &str| -> Option<Vec<stocknote_review::Bar>> {
+                match &hz_db {
+                    Some(_) => hz_bars.get(code).cloned(),
+                    None => stocknote_tailpick::fetch_stock_bars_adjusted(
+                        code,
+                        stocknote_tailpick::Adjust::Hfq,
+                    ),
+                }
+            };
+            let hz_flow: std::collections::HashMap<String, Vec<(String, f64, Option<f64>)>> =
+                if hz_veto {
+                    let db = Database::open(&path)?;
+                    db.ensure_schema()?;
+                    codes
+                        .iter()
+                        .map(|c| (c.clone(), db.fund_flow_for(c).unwrap_or_default()))
+                        .filter(|(_, rows)| !rows.is_empty())
+                        .collect()
+                } else {
+                    std::collections::HashMap::new()
+                };
+            let hz_veto_fn = |code: &str, date: &str| -> bool {
+                let Some(rows) = hz_flow.get(code) else {
+                    return false;
+                };
+                match rows.iter().rev().find(|r| r.0.as_str() < date) {
+                    Some((_, main, turn)) => {
+                        *main <= -stocknote_tailpick::MAIN_FLOW_THRESHOLD
+                            || turn.is_some_and(|t| t >= stocknote_tailpick::HIGH_TURNOVER_PCT)
+                    }
+                    None => false,
+                }
+            };
+            let rows = if hz_veto {
+                stocknote_tailpick::run_horizon_matrix_with_veto(
+                    &codes,
+                    from,
+                    to,
+                    &holds,
+                    &hz_bars_of,
+                    &hz_veto_fn,
+                )
+            } else {
+                stocknote_tailpick::run_horizon_matrix_with(&codes, from, to, &holds, &hz_bars_of)
+            };
             println!(
                 "HORIZON-MATRIX codes={} from={} to={} holds={:?}",
                 codes.len(),

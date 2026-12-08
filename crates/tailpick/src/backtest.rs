@@ -250,9 +250,45 @@ pub fn run_backtest_with<F>(
 where
     F: Fn(&str) -> Option<Vec<stocknote_review::Bar>>,
 {
+    run_backtest_inner(codes, from, to, cfg, bars_of, &|_, _| false).0
+}
+
+/// Same backtest, but with a veto on the entry: `veto(code, date)` returning
+/// true drops the signal and counts it. Used to ask the only question that
+/// matters for the flow tags — does refusing to buy what already shows heavy
+/// outflow / blown-out turnover improve the picker's own trades?
+///
+/// The veto sees the *signal day*; a caller that wants the previous session's
+/// flow (what you actually know at 14:30) resolves that inside the closure.
+pub fn run_backtest_with_veto<F>(
+    codes: &[String],
+    from: &str,
+    to: &str,
+    cfg: &stocknote_review::Config,
+    bars_of: &F,
+    veto: &dyn Fn(&str, &str) -> bool,
+) -> (BacktestResult, usize)
+where
+    F: Fn(&str) -> Option<Vec<stocknote_review::Bar>>,
+{
+    run_backtest_inner(codes, from, to, cfg, bars_of, veto)
+}
+
+fn run_backtest_inner<F>(
+    codes: &[String],
+    from: &str,
+    to: &str,
+    cfg: &stocknote_review::Config,
+    bars_of: &F,
+    veto: &dyn Fn(&str, &str) -> bool,
+) -> (BacktestResult, usize)
+where
+    F: Fn(&str) -> Option<Vec<stocknote_review::Bar>>,
+{
     let mut trades: Vec<ClosedTrade> = Vec::new();
     let mut tags: Vec<Vec<String>> = Vec::new();
     let mut skipped_unfillable = 0usize;
+    let mut vetoed = 0usize;
 
     let bt_names = crate::names_map_cached();
     // Same market clock as the live path, but resolved at the backtest's end
@@ -294,6 +330,10 @@ where
                 continue;
             };
             if row.sig.is_empty() {
+                continue;
+            }
+            if veto(code, &bars[i].d) {
+                vetoed += 1;
                 continue;
             }
             // P1-3: you cannot buy into a sealed limit-up close, and you cannot
@@ -362,7 +402,7 @@ where
         peak = peak.max(equity);
         max_dd = max_dd.min(equity - peak);
     }
-    BacktestResult {
+    let result = BacktestResult {
         codes: codes.to_vec(),
         from: from.into(),
         to: to.into(),
@@ -371,7 +411,8 @@ where
         max_drawdown_pct: max_dd,
         by_strategy,
         skipped_unfillable,
-    }
+    };
+    (result, vetoed)
 }
 
 /// One cell of the strategy x holding-horizon matrix.
@@ -410,6 +451,36 @@ pub fn run_horizon_matrix_with<F>(
     to: &str,
     holds: &[usize],
     bars_of: &F,
+) -> Vec<HorizonRow>
+where
+    F: Fn(&str) -> Option<Vec<stocknote_review::Bar>>,
+{
+    run_horizon_inner(codes, from, to, holds, bars_of, &|_, _| false)
+}
+
+/// Horizon matrix with an entry veto, so the veto can be judged at the holding
+/// period the picker actually uses instead of at tomorrow's exit.
+pub fn run_horizon_matrix_with_veto<F>(
+    codes: &[String],
+    from: &str,
+    to: &str,
+    holds: &[usize],
+    bars_of: &F,
+    veto: &dyn Fn(&str, &str) -> bool,
+) -> Vec<HorizonRow>
+where
+    F: Fn(&str) -> Option<Vec<stocknote_review::Bar>>,
+{
+    run_horizon_inner(codes, from, to, holds, bars_of, veto)
+}
+
+fn run_horizon_inner<F>(
+    codes: &[String],
+    from: &str,
+    to: &str,
+    holds: &[usize],
+    bars_of: &F,
+    veto: &dyn Fn(&str, &str) -> bool,
 ) -> Vec<HorizonRow>
 where
     F: Fn(&str) -> Option<Vec<stocknote_review::Bar>>,
@@ -475,6 +546,9 @@ where
                 continue;
             };
             if row.sig.is_empty() {
+                continue;
+            }
+            if veto(code, &bars[i].d) {
                 continue;
             }
             // You cannot buy into a sealed limit-up close.
@@ -685,6 +759,42 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn the_veto_drops_exactly_the_signals_it_is_given() {
+        let codes = vec!["600000".to_string()];
+        let bars = series(200);
+        let to = bars.last().unwrap().d.clone();
+        let lookup = move |_: &str| Some(bars.clone());
+
+        let plain = run_backtest_with(&codes, "2026-01-01", &to, &backtest_cfg(), &lookup);
+        assert!(!plain.trades.is_empty(), "fixture should produce trades");
+
+        // A veto that never fires must not change a single trade.
+        let (same, vetoed) = run_backtest_with_veto(
+            &codes,
+            "2026-01-01",
+            &to,
+            &backtest_cfg(),
+            &lookup,
+            &|_, _| false,
+        );
+        assert_eq!(same.trades.len(), plain.trades.len());
+        assert_eq!(vetoed, 0);
+
+        // A veto that always fires must remove every one of them, and count
+        // the rejections rather than silently dropping them.
+        let (none, vetoed) = run_backtest_with_veto(
+            &codes,
+            "2026-01-01",
+            &to,
+            &backtest_cfg(),
+            &lookup,
+            &|_, _| true,
+        );
+        assert_eq!(none.trades.len(), 0);
+        assert!(vetoed > 0, "vetoed count must report what it refused");
     }
 
     #[test]
