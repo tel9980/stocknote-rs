@@ -383,7 +383,7 @@ pub fn rank_sina_sectors(rows: &[SinaSector], continuity: &HashMap<String, i64>)
     out
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct Pick {
     pub signal_id: Option<i64>,
     pub code: String,
@@ -415,6 +415,9 @@ pub struct Pick {
     /// sessions to pay, mean reversion peaks around five.
     #[serde(default = "default_hold_days")]
     pub hold_days: u32,
+    /// 当日涨幅（%）。14:30 能不能按信号价买到，全看这个数。
+    #[serde(default)]
+    pub chg_pct: f64,
 }
 
 fn default_hold_days() -> u32 {
@@ -491,6 +494,8 @@ pub struct AnalysisExtras {
     /// Auto-settled results: (pnl_pct, settle_date). This is the scoreboard
     /// that does not depend on whether anyone remembered to type a fill.
     pub settles: Vec<(f64, String)>,
+    /// 未平仓的行业分布：(行业名, 未平仓只数)。跨日集中度上限的输入。
+    pub open_industries: Vec<(String, i64)>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -596,6 +601,22 @@ pub struct TailpickOutput {
     /// the two would make the page lie about what it is showing.
     #[serde(default)]
     pub pattern_picks: Vec<PatternPick>,
+    /// 形态扫描这一块的状态。空列表 + 空说明 = 「今天真没有」，两者必须能分开。
+    #[serde(default)]
+    pub pattern_note: String,
+    /// 这一批信号在 14:30 到底能不能买。空表示没有异议，不是「没检查」。
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    /// 已自动回填的历史成绩，按结算日排序，页面画曲线用。
+    #[serde(default)]
+    pub history: Vec<HistoryPoint>,
+}
+
+/// 一笔已结算信号的结果，页面画累计曲线用。
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct HistoryPoint {
+    pub date: String,
+    pub pnl_pct: f64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -675,15 +696,47 @@ fn blacklist_for_today(date: &str, run_today: bool) -> Blacklist {
         .clone()
 }
 
-pub fn pick_stocks(
-    sector_constituents: &HashMap<String, Vec<(String, String)>>,
-    klines: &HashMap<String, Vec<stocknote_review::Bar>>,
-    limitup_codes: &std::collections::HashSet<String>,
-    sectors: &[Sector],
-    max: usize,
-    open_notional: f64,
-    blacklist: &Blacklist,
-) -> Vec<Pick> {
+/// What the picker saw, not just what it kept.
+///
+/// A run that ends with zero picks has to be able to say *why*: "nothing hit a
+/// strategy" and "everything had already sealed the limit board" are different
+/// failures, and only the second one means the tool worked and the market did
+/// not cooperate.
+#[derive(Clone, Debug, Default)]
+pub struct PickScan {
+    pub picks: Vec<Pick>,
+    /// 至少命中一个策略的候选数（分母）。
+    pub signal_hits: usize,
+    /// 其中当日涨幅已到涨停板、按信号价买不进、被排除的数量。
+    pub at_limit: usize,
+}
+
+/// 选股扫描的输入。
+///
+/// 打包成结构体不是为了好看：每加一条风控规则就要改一次签名、改一遍调用点，
+/// 迟早会有人把参数顺序搞错（涨停价和信号价搞反就是一场事故）。
+pub struct ScanInput<'a> {
+    pub constituents: &'a HashMap<String, Vec<(String, String)>>,
+    pub klines: &'a HashMap<String, Vec<stocknote_review::Bar>>,
+    pub limitup_codes: &'a std::collections::HashSet<String>,
+    pub sectors: &'a [Sector],
+    pub max: usize,
+    pub open_notional: f64,
+    pub blacklist: &'a Blacklist,
+    pub open_industries: &'a [(String, i64)],
+}
+
+pub fn scan_stocks(input: ScanInput<'_>) -> PickScan {
+    let ScanInput {
+        constituents: sector_constituents,
+        klines,
+        limitup_codes,
+        sectors,
+        max,
+        open_notional,
+        blacklist,
+        open_industries,
+    } = input;
     let cfg = stocknote_review::Config {
         s1: true,
         s2: true,
@@ -695,11 +748,13 @@ pub fn pick_stocks(
         atr_max: 8.0,
     };
     let mut picks: Vec<Pick> = Vec::new();
+    let mut signal_hits = 0usize;
+    let mut at_limit = 0usize;
     for sec in sectors {
         let Some(members) = sector_constituents.get(&sec.code) else {
             continue;
         };
-        let mut rows: Vec<(stocknote_review::Row, String)> = Vec::new();
+        let mut rows: Vec<(stocknote_review::Row, String, f64)> = Vec::new();
         for (code, name) in members {
             if !is_tradable(code, name) {
                 continue;
@@ -725,6 +780,14 @@ pub fn pick_stocks(
             if row.sig.is_empty() {
                 continue;
             }
+            // 已经涨停的票发出去没有意义：信号价就是涨停价，挂单排队也成交不了。
+            // 与回测同一判据（entry_chg >= price_limit_pct - 0.2）。
+            signal_hits += 1;
+            let chg_pct = entry_chg_pct(bars).unwrap_or(0.0);
+            if is_at_limit_up(code, chg_pct) {
+                at_limit += 1;
+                continue;
+            }
             // 叠加短线因子：涨停基因、低吸位置、量比。
             let mut bonus = 0i64;
             if limitup_codes.contains(code) {
@@ -737,12 +800,12 @@ pub fn pick_stocks(
                 bonus += 3;
             }
             row.score = (row.score + bonus).min(100);
-            rows.push((row, name.clone()));
+            rows.push((row, name.clone(), chg_pct));
         }
         rows.sort_by_key(|a| std::cmp::Reverse(a.0.score));
         // One name per sector: two picks from the same industry are one bet on
         // the industry, not two independent ideas.
-        for (row, _name) in rows.into_iter().take(1) {
+        for (row, _name, chg_pct) in rows.into_iter().take(1) {
             let signals: Vec<String> = row.sig.iter().map(|s| s.to_string()).collect();
             // Compute strategy text before moving row's String fields into Pick.
             let buy_conditions = trade_conditions(&row, &cfg, true);
@@ -773,6 +836,7 @@ pub fn pick_stocks(
                 open_price,
                 bar_date,
                 hold_days,
+                chg_pct,
             });
         }
     }
@@ -789,7 +853,35 @@ pub fn pick_stocks(
         MAX_TOTAL_EXPOSURE,
         open_notional,
     );
-    picks
+    cap_industry_with_open(&mut picks, MAX_PER_INDUSTRY, open_industries);
+    PickScan {
+        picks,
+        signal_hits,
+        at_limit,
+    }
+}
+
+/// Convenience wrapper for callers that only want the list (tests, backtests).
+pub fn pick_stocks(
+    sector_constituents: &HashMap<String, Vec<(String, String)>>,
+    klines: &HashMap<String, Vec<stocknote_review::Bar>>,
+    limitup_codes: &std::collections::HashSet<String>,
+    sectors: &[Sector],
+    max: usize,
+    open_notional: f64,
+    blacklist: &Blacklist,
+) -> Vec<Pick> {
+    scan_stocks(ScanInput {
+        constituents: sector_constituents,
+        klines,
+        limitup_codes,
+        sectors,
+        max,
+        open_notional,
+        blacklist,
+        open_industries: &[],
+    })
+    .picks
 }
 
 /// Eastmoney clist `data.diff` may be an array or an object keyed by index.
@@ -962,6 +1054,32 @@ pub const MAX_POSITION: f64 = 0.20;
 pub const MAX_TOTAL_EXPOSURE: f64 = 0.50;
 /// Stop distance, in ATRs. Two ATRs sits outside normal noise.
 pub const ATR_STOP_MULT: f64 = 2.0;
+/// 当日涨幅超过这个数，14:30 再买就是追高：可以发，但必须说清楚。
+pub const CHASE_WARN_PCT: f64 = 7.0;
+
+/// 当日涨幅（%），用最后两根 K 线算：`(今收/昨收 - 1) × 100`。
+///
+/// 这是「今天还能不能按信号价买到」的唯一判据。涨停池（`limitup_codes`）
+/// 不行——池子抓不到时它是空集，检查就静默失效，2026-12-08 三只票全在
+/// +10%~+13% 却照样发出去，就是这个原因。回测里早就排除了这类样本
+/// （`entry_chg >= price_limit_pct - 0.2`），实盘必须用同一把尺子。
+pub fn entry_chg_pct(bars: &[stocknote_review::Bar]) -> Option<f64> {
+    let n = bars.len();
+    if n < 2 {
+        return None;
+    }
+    let prev = bars[n - 2].c;
+    let last = bars[n - 1].c;
+    if !(prev.is_finite() && prev > 0.0) || !last.is_finite() {
+        return None;
+    }
+    Some((last / prev - 1.0) * 100.0)
+}
+
+/// 是否已经贴着涨停板，按信号价买不进。
+pub fn is_at_limit_up(code: &str, chg_pct: f64) -> bool {
+    chg_pct >= price_limit_pct(code) - 0.2
+}
 
 /// Industry identity of a sector name.
 ///
@@ -1014,6 +1132,33 @@ pub fn cap_exposure_with_open(
         kept.push(p);
     }
     *picks = kept;
+}
+
+/// 同一个行业最多同时持有几只。
+///
+/// 金额上限只管钱，不管「这几只是不是同一件事」。连续三天都选在同一个板块，
+/// 名义金额没超，风险却全押在一处。
+pub const MAX_PER_INDUSTRY: i64 = 2;
+
+/// 把已经持有的行业数算进来，超出的新信号直接丢掉。
+pub fn cap_industry_with_open(
+    picks: &mut Vec<Pick>,
+    max_per_industry: i64,
+    open: &[(String, i64)],
+) {
+    let mut counts: HashMap<String, i64> = HashMap::new();
+    for (name, n) in open {
+        *counts.entry(industry_key(name)).or_insert(0) += *n;
+    }
+    picks.retain(|p| {
+        let key = industry_key(&p.sector);
+        let c = counts.entry(key).or_insert(0);
+        if *c >= max_per_industry {
+            return false;
+        }
+        *c += 1;
+        true
+    });
 }
 
 /// Returns `(stop_price, suggested_shares)` for one pick.
@@ -1637,19 +1782,26 @@ pub fn run_analysis_on(extra: Option<AnalysisExtras>, date: &str) -> TailpickOut
     let _ = code_owner;
     let degraded_flag = degraded && !sectors.is_empty();
     let open_notional = extra.as_ref().map(|e| e.open_notional).unwrap_or(0.0);
+    let open_industries: Vec<(String, i64)> = extra
+        .as_ref()
+        .map(|e| e.open_industries.clone())
+        .unwrap_or_default();
     // Fundamental landmines: a loss warning published tonight or a lock-up
     // expiring tomorrow. Built once per process; a failed fetch degrades to an
     // empty list rather than blocking the 14:30 run.
     let bl = blacklist_for_today(date, run_today);
-    let mut picks = pick_stocks(
-        &constituents,
-        &klines,
-        &limitup_codes,
-        &sectors,
-        3,
+    let scan = scan_stocks(ScanInput {
+        constituents: &constituents,
+        klines: &klines,
+        limitup_codes: &limitup_codes,
+        sectors: &sectors,
+        max: 3,
         open_notional,
-        &bl,
-    );
+        blacklist: &bl,
+        open_industries: &open_industries,
+    });
+    let mut picks = scan.picks.clone();
+    let warnings = fill_warnings(&picks, scan.signal_hits, scan.at_limit);
     // Only report vetoes that were actually in front of us.
     let mut blacklisted: Vec<BlackEntry> = Vec::new();
     for sec in &sectors {
@@ -1707,7 +1859,54 @@ pub fn run_analysis_on(extra: Option<AnalysisExtras>, date: &str) -> TailpickOut
         // Filled by the CLI, which owns the DB handle: the analysis itself is
         // pure so the golden gate and the backtests can call it without a file.
         pattern_picks: Vec::new(),
+        pattern_note: String::new(),
+        warnings,
+        history: extra
+            .as_ref()
+            .map(|e| {
+                let mut h: Vec<HistoryPoint> = e
+                    .settles
+                    .iter()
+                    .map(|(p, d)| HistoryPoint {
+                        date: d.clone(),
+                        pnl_pct: *p,
+                    })
+                    .collect();
+                h.sort_by(|a, b| a.date.cmp(&b.date));
+                if h.len() > 120 {
+                    h = h.split_off(h.len() - 120);
+                }
+                h
+            })
+            .unwrap_or_default(),
     }
+}
+
+/// 说清楚这批信号「能不能买到」。空向量 = 没有异议。
+pub fn fill_warnings(picks: &[Pick], signal_hits: usize, at_limit: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if at_limit > 0 {
+        out.push(format!(
+            "{at_limit} 只候选当日已到涨停板，按信号价买不进，已排除"
+        ));
+    }
+    let chasing = picks.iter().filter(|p| p.chg_pct >= CHASE_WARN_PCT).count();
+    if chasing > 0 {
+        if chasing == picks.len() {
+            out.push(format!(
+                "今天 {} 只全部当日涨幅 ≥{CHASE_WARN_PCT:.0}%，14:30 买入就是追高",
+                picks.len()
+            ));
+        } else {
+            out.push(format!(
+                "{chasing} 只当日涨幅 ≥{CHASE_WARN_PCT:.0}%，注意追高"
+            ));
+        }
+    }
+    if picks.is_empty() && signal_hits > 0 && at_limit == signal_hits {
+        out.push("命中策略的票全部封在涨停板上，今天没有可执行的买点".to_string());
+    }
+    out
 }
 
 /// A zeroed Stats for the "nothing recorded yet" case. The page renders this as
@@ -2028,6 +2227,7 @@ mod tests {
             open_price: None,
             bar_date: String::new(),
             hold_days: 10,
+            chg_pct: 0.0,
         }
     }
 
@@ -2493,8 +2693,20 @@ pub struct PickCheck {
     pub signal_price: f64,
     pub check_price: f64,
     pub drift_pct: f64,
-    /// "ok" | "chase" | "fade"
+    /// "ok" | "chase" | "fade" | "sealed"
+    ///
+    /// `sealed` 是单独一档：涨停封板的漂移是 0.00%，看起来最「稳」，实际是
+    /// 根本买不进。把它归到 ok 里，复核价这一列就在骗人。
     pub verdict: String,
+    /// 当日涨幅（%）。
+    #[serde(default)]
+    pub chg_pct: f64,
+    /// 涨停价；封板时现价贴着它。
+    #[serde(default)]
+    pub limit_up: Option<f64>,
+    /// 量比：封板 + 低量比 = 一字板；高量比 = 开板换手。
+    #[serde(default)]
+    pub volume_ratio: Option<f64>,
 }
 
 /// Drift beyond this is worth a second look before sending the order.
@@ -2510,46 +2722,257 @@ pub fn classify_drift(drift_pct: f64, warn: f64) -> &'static str {
     }
 }
 
+/// 行情原始行。模型层的 `Quote` 只留了价格和市值，但复核要的是另外三个
+/// 字段：昨收（算当日涨幅）、涨停价（判封板）、量比（判是封住还是砸开）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RawQuote {
+    pub code: String,
+    pub name: String,
+    pub price: f64,
+    pub prev_close: f64,
+    pub chg_pct: f64,
+    pub limit_up: Option<f64>,
+    pub volume_ratio: Option<f64>,
+}
+
+/// 解析腾讯行情正文（已 GBK 解码）。字段位置是协议固定的：
+/// 3=现价 4=昨收 32=涨跌幅% 47=涨停价 49=量比。
+pub fn parse_raw_quotes(text: &str) -> Vec<RawQuote> {
+    let mut out: Vec<RawQuote> = Vec::new();
+    for line in text.split(';') {
+        let Some(eq) = line.find('=') else { continue };
+        let body = line[eq + 1..].trim().trim_matches('"');
+        let f: Vec<&str> = body.split('~').collect();
+        if f.len() < 50 {
+            continue;
+        }
+        let num = |i: usize| f[i].trim().parse::<f64>().ok();
+        let Some(price) = num(3) else { continue };
+        if price <= 0.0 {
+            continue;
+        }
+        let prev_close = num(4).unwrap_or(0.0);
+        let chg_pct = num(32).unwrap_or_else(|| {
+            if prev_close > 0.0 {
+                (price / prev_close - 1.0) * 100.0
+            } else {
+                0.0
+            }
+        });
+        let limit_up = num(47).filter(|v| *v > 0.0);
+        let volume_ratio = num(49).filter(|v| *v > 0.0);
+        out.push(RawQuote {
+            code: f[2].trim().to_string(),
+            name: f[1].trim().to_string(),
+            price,
+            prev_close,
+            chg_pct,
+            limit_up,
+            volume_ratio,
+        });
+    }
+    out
+}
+
+/// 拉一批原始行情（腾讯，每批 50 个代码）。
+pub fn fetch_raw_quotes(codes: &[String]) -> Vec<RawQuote> {
+    let mut out: Vec<RawQuote> = Vec::new();
+    for chunk in codes.chunks(50) {
+        let symbols: Vec<String> = chunk
+            .iter()
+            .map(|c| stocknote_quote::format_stock_code(c))
+            .collect();
+        let url = format!("https://qt.gtimg.cn/q={}", symbols.join(","));
+        let Ok(bytes) = http_get_bytes(&url) else {
+            continue;
+        };
+        out.extend(parse_raw_quotes(&stocknote_quote::decode_gbk(&bytes)));
+    }
+    out
+}
+
 /// Re-price the given (code, name, signal_price) rows against the live feed.
 pub fn check_picks(rows: &[(String, String, f64)]) -> Vec<PickCheck> {
     let codes: Vec<String> = rows.iter().map(|r| r.0.clone()).collect();
-    let Ok(quotes) = stocknote_quote::fetch_quotes(&codes) else {
-        return Vec::new();
-    };
-    // The feed returns market-prefixed codes ("sz000521"); the DB stores bare
-    // digits, so the join key has to be the digit part.
-    let bare = |code: &str| -> String {
-        code.chars()
-            .filter(char::is_ascii_digit)
-            .collect::<String>()
-    };
-    let mut by_code: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
-    for q in &quotes {
-        if let Some(p) = q
-            .current_price
-            .as_deref()
-            .and_then(|s| s.parse::<f64>().ok())
-        {
-            if p > 0.0 {
-                by_code.insert(bare(&q.code), p);
+    let raw = fetch_raw_quotes(&codes);
+    // 腾讯不可用时退回模型层报价：至少能报漂移，只是判不了封板。
+    let mut by_code: std::collections::HashMap<String, RawQuote> = std::collections::HashMap::new();
+    for q in raw {
+        by_code.insert(q.code.clone(), q);
+    }
+    if by_code.is_empty() {
+        if let Ok(quotes) = stocknote_quote::fetch_quotes(&codes) {
+            for q in quotes {
+                let bare: String = q
+                    .code
+                    .chars()
+                    .filter(char::is_ascii_digit)
+                    .collect::<String>();
+                if let Some(p) = q
+                    .current_price
+                    .as_deref()
+                    .and_then(|s| s.parse::<f64>().ok())
+                {
+                    if p > 0.0 {
+                        by_code.insert(
+                            bare.clone(),
+                            RawQuote {
+                                code: bare,
+                                name: q.name.clone(),
+                                price: p,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                }
             }
         }
     }
     rows.iter()
         .filter_map(|(code, name, sig)| {
-            let check = *by_code.get(code.as_str())?;
-            if *sig <= 0.0 {
+            let q = by_code.get(code.as_str())?;
+            if *sig <= 0.0 || q.price <= 0.0 {
                 return None;
             }
-            let drift = (check - sig) / sig * 100.0;
+            let drift = (q.price - sig) / sig * 100.0;
+            let verdict = check_verdict(q, drift);
             Some(PickCheck {
                 code: code.clone(),
                 name: name.clone(),
                 signal_price: *sig,
-                check_price: check,
+                check_price: q.price,
                 drift_pct: drift,
-                verdict: classify_drift(drift, CHECK_DRIFT_WARN).to_string(),
+                verdict: verdict.to_string(),
+                chg_pct: q.chg_pct,
+                limit_up: q.limit_up,
+                volume_ratio: q.volume_ratio,
             })
         })
         .collect()
+}
+
+/// 封板优先于漂移：贴在涨停价上的票，漂移是多少都买不进。
+pub fn check_verdict(q: &RawQuote, drift_pct: f64) -> &'static str {
+    if let Some(lu) = q.limit_up {
+        if lu > 0.0 && q.price >= lu - 0.001 {
+            return "sealed";
+        }
+    }
+    classify_drift(drift_pct, CHECK_DRIFT_WARN)
+}
+
+#[cfg(test)]
+mod tests_fillability {
+    use super::*;
+
+    fn bars(closes: &[f64]) -> Vec<stocknote_review::Bar> {
+        closes
+            .iter()
+            .enumerate()
+            .map(|(i, c)| stocknote_review::Bar {
+                d: format!("2026-12-{:02}", i + 1),
+                o: *c,
+                h: *c,
+                l: *c,
+                c: *c,
+                v: 1000.0,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn entry_move_is_measured_against_the_previous_bar() {
+        let b = bars(&[10.0, 11.0]);
+        assert!((entry_chg_pct(&b).unwrap() - 10.0).abs() < 1e-9);
+        assert!(entry_chg_pct(&bars(&[10.0])).is_none());
+    }
+
+    #[test]
+    fn a_sealed_limit_up_is_not_a_buyable_pick() {
+        // 2026-12-08 的真实数字：603893 瑞芯微 220.96 → 243.06，正是 +10%。
+        let main = bars(&[220.96, 243.06]);
+        assert!(is_at_limit_up("603893", entry_chg_pct(&main).unwrap()));
+        // 创业板 20% 的板：+13% 还能买。
+        let gem = bars(&[15.32, 17.34]);
+        assert!(!is_at_limit_up("300686", entry_chg_pct(&gem).unwrap()));
+    }
+
+    #[test]
+    fn warnings_say_why_there_are_no_picks() {
+        let w = fill_warnings(&[], 3, 3);
+        assert!(w.iter().any(|s| s.contains("全部封在涨停板")));
+        let w2 = fill_warnings(&[], 0, 0);
+        assert!(
+            w2.is_empty(),
+            "no candidates is not a warning, it is a quiet day"
+        );
+    }
+
+    #[test]
+    fn a_sealed_quote_reads_as_sealed_not_as_zero_drift() {
+        let q = RawQuote {
+            code: "603893".into(),
+            price: 243.06,
+            prev_close: 220.96,
+            chg_pct: 10.0,
+            limit_up: Some(243.06),
+            ..Default::default()
+        };
+        assert_eq!(check_verdict(&q, 0.0), "sealed");
+        let open_board = RawQuote {
+            limit_up: Some(243.06),
+            price: 240.0,
+            ..q.clone()
+        };
+        assert_ne!(check_verdict(&open_board, 0.0), "sealed");
+    }
+
+    #[test]
+    fn tencent_quote_line_yields_the_fields_the_check_needs() {
+        // 真实抓到的 88 段行情，只保留判断用得上的位置。
+        // 字段位置是协议固定的，所以按索引造行，而不是手抄一串 0。
+        let mut f = vec!["0"; 88];
+        f[1] = "瑞芯微";
+        f[2] = "603893";
+        f[3] = "243.06";
+        f[4] = "220.96";
+        f[32] = "10.00";
+        f[47] = "243.06";
+        f[49] = "0.76";
+        let line = format!("v_sh603893=\"{}\";", f.join("~"));
+        let q = parse_raw_quotes(&line);
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].code, "603893");
+        assert!((q[0].price - 243.06).abs() < 1e-9);
+        assert!((q[0].prev_close - 220.96).abs() < 1e-9);
+        assert!((q[0].chg_pct - 10.0).abs() < 1e-9);
+        assert_eq!(q[0].limit_up, Some(243.06));
+        assert_eq!(q[0].volume_ratio, Some(0.76));
+    }
+
+    #[test]
+    fn industry_cap_counts_what_is_already_held() {
+        let mk = |code: &str, sector: &str| Pick {
+            code: code.into(),
+            name: code.into(),
+            sector: sector.into(),
+            signal_price: 10.0,
+            suggested_shares: 100,
+            ..Default::default()
+        };
+        // 已持有 1 只白酒、上限 2：今天只能再加 1 只，第三只白酒被丢掉。
+        let mut picks = vec![
+            mk("600000", "白酒Ⅱ"),
+            mk("600001", "白酒Ⅲ"),
+            mk("600002", "银行"),
+        ];
+        cap_industry_with_open(&mut picks, 2, &[("白酒".into(), 1)]);
+        let codes: Vec<&str> = picks.iter().map(|p| p.code.as_str()).collect();
+        assert_eq!(codes, vec!["600000", "600002"]);
+        // 已持有 2 只：今天一只都不加。
+        let mut picks = vec![mk("600000", "白酒Ⅱ"), mk("600002", "银行")];
+        cap_industry_with_open(&mut picks, 2, &[("白酒".into(), 2)]);
+        let codes: Vec<&str> = picks.iter().map(|p| p.code.as_str()).collect();
+        assert_eq!(codes, vec!["600002"]);
+    }
 }

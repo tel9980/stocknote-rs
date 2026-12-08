@@ -111,6 +111,7 @@
     <div class="status" style="margin:-4px 0 8px;color:#888">导出后在本机跑 <code>stocknote tailpick-import-fills --file 成交记录_YYYY-MM-DD.csv</code>，把浏览器里的成交价并进数据库，统计/回测/导出就都认它了（重复导入不会重复记账）。</div>
     <div id="tp-black" style="margin:10px 0;padding:8px 10px;background:#2a2210;border:1px solid #4a3c14;border-left:3px solid #f9a825;color:#f0dcae;font-size:13px;display:none"></div>
     <div id="tp-pattern" style="margin:10px 0;padding:8px 10px;background:#131f36;border:1px solid #24395c;border-left:3px solid #5b8ee8;color:#cfdcf5;font-size:13px;display:none"></div>
+    <div id="tp-history" style="margin:10px 0;padding:8px 10px;background:#101a2b;border:1px solid #22334d;border-left:3px solid #2e7d32;color:#cfdcf5;font-size:12px;display:none"></div>
     <div id="tp-heat" style="margin:10px 0;padding:8px 10px;background:#251a2c;border:1px solid #452a52;border-left:3px solid #b060c8;color:#e6d3ec;font-size:13px;display:none"></div>
     <div style="overflow-x:auto"><table id="tp-picks"><thead><tr><th>编号</th><th>代码</th><th>名称</th><th>板块</th><th>信号价</th><th>评分</th><th>信号</th><th>买入条件</th><th>证伪条件</th><th>状态</th><th>买入价</th><th>卖出价</th><th>盈亏%</th><th>持有</th><th>止损</th><th>建议股数</th><th>复核价</th></tr></thead><tbody></tbody></table></div>
   </div>
@@ -401,7 +402,11 @@ function renderPicks(picks){
     const push=(el)=>{ if(typeof el==='string') el=tpCell(el); tr.appendChild(el); };
     push(p.signal_id!=null?'#'+p.signal_id:'-');
     push(tpVal(p.code)); push(tpVal(p.name)); push(tpVal(p.sector));
-    push(tpNum(p.signal_price)); push(tpNum(p.score));
+    const pxEl=tpCell(tpNum(p.signal_price));
+    const chg=Number(p.chg_pct);
+    if(chg>=7){ pxEl.textContent=tpNum(p.signal_price)+' (+'+chg.toFixed(1)+'%)'; pxEl.style.color='#c62828'; pxEl.title='当日已涨 '+chg.toFixed(1)+'%，14:30 买入即追高'; }
+    else if(chg){ pxEl.title='当日涨幅 '+(chg>0?'+':'')+chg.toFixed(2)+'%'; }
+    push(pxEl); push(tpNum(p.score));
     push(Array.isArray(p.signals)&&p.signals.length?p.signals.map(tpVal).join(' / '):'-');
     push(tpCell(tpVal(p.buy_conditions),'wrap'));
     push(tpCell(tpVal(p.falsify),'wrap'));
@@ -420,12 +425,16 @@ function renderPicks(picks){
     const ck=lastChecks[String(p.code)];
     if(ck){
       const drift=Number(ck.drift_pct);
-      const txt=tpNum(ck.check_price)+' ('+(drift>0?'+':'')+drift.toFixed(2)+'%)';
+      // 封涨停的漂移是 0.00%，看起来最稳，实际根本买不进 —— 单独一档。
+      const sealed=ck.verdict==='sealed';
+      const txt=sealed ? ('封涨停 '+tpNum(ck.check_price)+' 买不进')
+                       : (tpNum(ck.check_price)+' ('+(drift>0?'+':'')+drift.toFixed(2)+'%)');
       const el=tpCell(txt);
-      el.title = ck.verdict==='chase' ? '已高于信号价，追高买入风险大'
+      el.title = sealed ? '现价已贴住涨停价，按信号价挂单买不到，别追'
+               : ck.verdict==='chase' ? '已高于信号价，追高买入风险大'
                : ck.verdict==='fade'  ? '已低于信号价，走弱，可考虑放弃'
                : '与信号价接近，可按信号价执行';
-      if(ck.verdict!=='ok'){ el.style.color='#c62828'; el.style.fontWeight='600'; }
+      if(sealed||ck.verdict!=='ok'){ el.style.color='#c62828'; el.style.fontWeight='600'; }
       push(el);
     } else {
       push('—');
@@ -465,10 +474,18 @@ function renderTodo(d){
     const span=hmin===hmax?('持有 '+hmin+' 个交易日'):('持有 '+hmin+'–'+hmax+' 个交易日');
     parts.push('14:55 复核后再下单，'+span+'，到期再卖（不是次日）。');
   }
+  // 能不能买到，比「买哪只」更早决定结果：封在板上的票漂移 0.00%，最像
+  // 「没问题」，实际是唯一买不进的。
+  const warns=Array.isArray(d.warnings)?d.warnings:[];
+  warns.forEach(function(w){ parts.push(w+'。'); });
   const checked=Object.keys(lastChecks).length;
   if(checked){
-    const bad=Object.keys(lastChecks).filter(k=>lastChecks[k].verdict&&lastChecks[k].verdict!=='ok').length;
-    parts.push(bad?('14:55 复核：'+bad+' 只偏离过大，按复核价判断别追。'):'14:55 复核：价格未明显偏离，可照原计划。');
+    const keys=Object.keys(lastChecks);
+    const sealed=keys.filter(k=>lastChecks[k].verdict==='sealed').length;
+    const bad=keys.filter(k=>lastChecks[k].verdict&&lastChecks[k].verdict!=='ok'&&lastChecks[k].verdict!=='sealed').length;
+    if(sealed){ parts.push('14:55 复核：'+sealed+' 只已封涨停，今天买不进，别追。'); }
+    else if(bad){ parts.push('14:55 复核：'+bad+' 只偏离过大，按复核价判断别追。'); }
+    else { parts.push('14:55 复核：价格未明显偏离，可照原计划。'); }
   }
   box.textContent=parts.join(' ');
   box.style.display=parts.length?'':'none';
@@ -479,8 +496,18 @@ function renderPattern(d){
   // signal.
   const box=document.getElementById('tp-pattern');
   const rows=Array.isArray(d.pattern_picks)?d.pattern_picks:[];
+  const note=typeof d.pattern_note==='string'?d.pattern_note:'';
   box.textContent='';
-  if(!rows.length){ box.style.display='none'; return; }
+  if(!rows.length){
+    // 「仓库没同步」和「今天真没有」是两件事，空着不说明等于把故障藏起来。
+    if(!note){ box.style.display='none'; return; }
+    box.style.display='';
+    const empty=document.createElement('div');
+    empty.style.color='#93a3bd';
+    empty.textContent='底部放量回踩：今天没有命中的票（'+note+'）';
+    box.appendChild(empty);
+    return;
+  }
   box.style.display='';
   const head=document.createElement('strong');
   head.textContent='底部放量回踩（持有 '+rows[0].hold_days+' 个交易日，不是次日卖）：';
@@ -495,11 +522,60 @@ function renderPattern(d){
     ul.appendChild(line);
   });
   box.appendChild(ul);
-  const note=document.createElement('div');
-  note.style.marginTop='4px';
-  note.style.color='#93a3bd';
-  note.textContent='口径：昨天的日线里出现「底部 + 放量上攻 + 缩量回踩到放量日起点、没破其最低」。全市场回测 2026-06~12 分半两段都比基线强（20 日：+3.6pp / +3.0pp）。';
-  box.appendChild(note);
+  const capNote=document.createElement('div');
+  capNote.style.marginTop='4px';
+  capNote.style.color='#93a3bd';
+  capNote.textContent='口径：昨天的日线里出现「底部 + 放量上攻 + 缩量回踩到放量日起点、没破其最低」。全市场回测 2026-06~12 分半两段都比基线强（20 日：+3.6pp / +3.0pp）。'
+    + (typeof d.pattern_note==='string'&&d.pattern_note?'（'+d.pattern_note+'）':'');
+  box.appendChild(capNote);
+}
+
+// 累计曲线：每条已结算信号的结果按结算日排开，画成一条线。
+// 只看平均值会被一两笔极端交易骗，线能看出「一直在赚」还是「靠一笔救回来」。
+function renderHistory(d){
+  const box=document.getElementById('tp-history');
+  const pts=Array.isArray(d.history)?d.history:[];
+  box.textContent='';
+  if(pts.length<2){ box.style.display='none'; return; }
+  box.style.display='';
+  let acc=0;
+  const cum=pts.map(function(p){ acc+=Number(p.pnl_pct)||0; return acc; });
+  const lo=Math.min.apply(null,cum), hi=Math.max.apply(null,cum);
+  const span=(hi-lo)||1;
+  const w=560, h=70, pad=4;
+  const xy=cum.map(function(v,i){
+    const x=pad+(w-2*pad)*(i/(cum.length-1));
+    const y=pad+(h-2*pad)*(1-(v-lo)/span);
+    return [x,y];
+  });
+  const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');
+  svg.setAttribute('viewBox','0 0 '+w+' '+h);
+  svg.setAttribute('width','100%');
+  svg.setAttribute('height',String(h));
+  svg.style.display='block';
+  // 零轴：累计收益为正还是为负，一眼要能看出来。
+  if(lo<0&&hi>0){
+    const zero=document.createElementNS('http://www.w3.org/2000/svg','line');
+    const y=pad+(h-2*pad)*(1-(0-lo)/span);
+    zero.setAttribute('x1',String(pad)); zero.setAttribute('x2',String(w-pad));
+    zero.setAttribute('y1',String(y)); zero.setAttribute('y2',String(y));
+    zero.setAttribute('stroke','#455a75'); zero.setAttribute('stroke-dasharray','3 3');
+    svg.appendChild(zero);
+  }
+  const poly=document.createElementNS('http://www.w3.org/2000/svg','polyline');
+  poly.setAttribute('points',xy.map(function(p){return p[0].toFixed(1)+','+p[1].toFixed(1);}).join(' '));
+  poly.setAttribute('fill','none');
+  poly.setAttribute('stroke',cum[cum.length-1]>=0?'#2e7d32':'#c62828');
+  poly.setAttribute('stroke-width','1.6');
+  svg.appendChild(poly);
+  box.appendChild(svg);
+  const cap=document.createElement('div');
+  cap.style.color='#93a3bd';
+  cap.style.marginTop='2px';
+  const last=pts[pts.length-1];
+  cap.textContent='已结算 '+pts.length+' 笔，累计 '+cum[cum.length-1].toFixed(1)+' 个百分点（每笔等权），'
+    +'最近一次 '+last.date+' '+(last.pnl_pct>0?'+':'')+Number(last.pnl_pct).toFixed(2)+'%';
+  box.appendChild(cap);
 }
 
 function renderBlacklist(d){
@@ -552,6 +628,7 @@ function renderTailpick(d){
   lastTailpick=d;
   renderBlacklist(d);
   renderPattern(d);
+  renderHistory(d);
   renderHeat(d);
   renderTodo(d);
   document.getElementById('tp-updated').textContent=tpVal(d.updated);
@@ -648,6 +725,7 @@ function tpReset(msg){
   document.getElementById('tp-pattern').style.display='none';
   document.getElementById('tp-heat').style.display='none';
   document.getElementById('tp-todo').style.display='none';
+  document.getElementById('tp-history').style.display='none';
 }
 // A bare fetch() has no timeout: a blocked or black-holed host never rejects,
 // so `await` hangs forever and the panel sticks on "加载中…". Always race it

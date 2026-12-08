@@ -171,6 +171,18 @@ check(
   'heat strip says it was tested and failed as a filter',
   /已回测验证/.test(html) && /别当过滤器/.test(html)
 );
+
+// 2026-12-08 的教训：三只票里两只封在涨停板，页面却显示漂移 0.00%，看起来
+// 最稳。买不买得到，比买哪只更早决定结果。
+check('sealed limit-ups get their own verdict', /ck\.verdict==='sealed'/.test(html) && /封涨停 /.test(html));
+check('banner repeats the warnings from the signal file', /Array\.isArray\(d\.warnings\)/.test(html));
+check('signal price shows how much it already ran', /p\.chg_pct/.test(html) && /14:30 买入即追高/.test(html));
+check('pattern block explains an empty scan instead of hiding it', /d\.pattern_note/.test(html) && /今天没有命中的票/.test(html));
+
+// 曲线：平均值会被一两笔极端交易骗，累计线能看出是不是靠一笔救回来的。
+check('page draws the settled-trade curve', /id="tp-history"/.test(html) && /function renderHistory\(/.test(html));
+check('curve is built as SVG, not innerHTML', /createElementNS\('http:\/\/www\.w3\.org\/2000\/svg'/.test(html));
+check('curve is cleared on reset', /tp-history'\)\.style\.display='none'/.test(html));
 console.log(failed ? `\n❌ page smoke FAILED (${failed})` : '\n✅ page smoke PASSED');
   process.exit(failed ? 1 : 0);
 })();

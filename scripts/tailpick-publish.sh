@@ -76,6 +76,9 @@ if extra:
             "picks": len(sig.get("picks") or []),
             "degraded": bool(sig.get("degraded")),
             "stale": bool(sig.get("stale")),
+            "warnings": sig.get("warnings") or [],
+            "pattern_picks": len(sig.get("pattern_picks") or []),
+            "pattern_note": sig.get("pattern_note") or "",
         }
     except Exception:
         pass
@@ -297,7 +300,10 @@ if d.get('degraded'):
 picks = d.get('picks') or []
 gate = d.get('gate') or {}
 if gate.get('ok') and not picks:
-    problems.append('gate open but 0 picks')
+    # 说清楚为什么没票：全封在涨停板上和「今天没有符合条件的票」是两件事，
+    # 前者是市场不给机会，后者是模型没意见。
+    warns = d.get('warnings') or []
+    problems.append('gate open but 0 picks' + ('（' + '；'.join(warns) + '）' if warns else ''))
 print('; '.join(problems))
 JSONGATE
 )"

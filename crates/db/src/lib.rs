@@ -6,7 +6,8 @@
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use std::path::Path;
-use stocknote_model::{DayBar, NoteAsset, NoteItem, Quote, StockItem, StockTrade, Tag};
+pub use stocknote_model::DayBar;
+use stocknote_model::{NoteAsset, NoteItem, Quote, StockItem, StockTrade, Tag};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -37,6 +38,17 @@ pub struct UnsettledSignal {
     pub price: f64,
     pub signals: String,
     pub stop_loss: f64,
+}
+
+/// 一条待结算的形态信号。
+#[derive(Clone, Debug, PartialEq)]
+pub struct PatternSignal {
+    pub id: i64,
+    pub date: String,
+    pub code: String,
+    pub name: String,
+    pub entry_price: f64,
+    pub hold_days: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -739,6 +751,94 @@ impl Database {
         Ok(self.conn.last_insert_rowid())
     }
 
+    /// 形态信号入库（幂等）。
+    ///
+    /// 形态票是独立的一笔交易：持有 20 个交易日，和尾盘那套「次日/10 日卖」
+    /// 不是一回事，所以单独一张表，绝不混进尾盘统计。
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_pattern_signal(
+        &self,
+        date: &str,
+        code: &str,
+        name: &str,
+        entry_price: f64,
+        surge_date: &str,
+        hold_days: i64,
+    ) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO pattern_signals(date,code,name,entry_price,surge_date,hold_days)
+             VALUES(?1,?2,?3,?4,?5,?6)
+             ON CONFLICT(date,code) DO UPDATE SET
+               name=excluded.name, entry_price=excluded.entry_price,
+               surge_date=excluded.surge_date, hold_days=excluded.hold_days",
+            params![date, code, name, entry_price, surge_date, hold_days],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// 还没有结算的形态信号。
+    pub fn pattern_unsettled(&self) -> Result<Vec<PatternSignal>> {
+        let mut st = self.conn.prepare(
+            "SELECT p.id,p.date,p.code,p.name,p.entry_price,p.hold_days
+             FROM pattern_signals p
+             LEFT JOIN pattern_settles t ON t.pattern_id = p.id
+             WHERE t.pattern_id IS NULL ORDER BY p.date, p.id",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok(PatternSignal {
+                id: r.get(0)?,
+                date: r.get(1)?,
+                code: r.get(2)?,
+                name: r.get(3)?,
+                entry_price: r.get(4)?,
+                hold_days: r.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn insert_pattern_settle(
+        &self,
+        pattern_id: i64,
+        settle_date: &str,
+        close: f64,
+        pnl_pct: f64,
+        computed_at: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO pattern_settles(pattern_id,settle_date,close,pnl_pct,computed_at)
+             VALUES(?1,?2,?3,?4,?5)
+             ON CONFLICT(pattern_id) DO UPDATE SET
+               settle_date=excluded.settle_date, close=excluded.close,
+               pnl_pct=excluded.pnl_pct, computed_at=excluded.computed_at",
+            params![pattern_id, settle_date, close, pnl_pct, computed_at],
+        )?;
+        Ok(())
+    }
+
+    /// (trades, wins, avg_return) over the settled pattern trades.
+    pub fn pattern_stats(&self) -> Result<(i64, i64, f64)> {
+        self.conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(CASE WHEN pnl_pct > 0 THEN 1 ELSE 0 END),0),
+                    COALESCE(AVG(pnl_pct),0)
+             FROM pattern_settles",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, f64>(2)?,
+                    ))
+                },
+            )
+            .map_err(Into::into)
+    }
+
     /// tailpick: record a manual fill (buy/sell) against a signal.
     pub fn add_tailpick_fill(
         &self,
@@ -846,6 +946,23 @@ impl Database {
             |r| r.get(0),
         )?;
         Ok(total.unwrap_or(0.0))
+    }
+
+    /// 未平仓信号的行业分布。跨日集中度上限的输入：金额上限只管钱，不管
+    /// 「这几只是不是同一件事」。
+    pub fn tailpick_open_industries(&self) -> Result<Vec<(String, i64)>> {
+        let mut st = self.conn.prepare(
+            "SELECT s.sector, COUNT(DISTINCT s.id) FROM tailpick_signals s
+             JOIN tailpick_fills f ON f.signal_id = s.id AND f.side='buy'
+             WHERE s.status <> 'closed'
+             GROUP BY s.sector",
+        )?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
     }
 
     /// Signals that have no result yet, oldest first.
@@ -1042,6 +1159,22 @@ impl Database {
     }
 
     /// `(trading_days, codes, first_date, last_date)`.
+    /// 丢掉 `keep_from` 之前的日线，返回删除行数。
+    ///
+    /// 仓库只为「近 N 个交易日的形态/回测」服务，再往前的数据没人查，却让
+    /// 库涨到几百 MB。删除后调用方应再跑一次 VACUUM 把页还给操作系统。
+    pub fn prune_daily_bars(&mut self, keep_from: &str) -> Result<usize> {
+        let n = self
+            .conn
+            .execute("DELETE FROM daily_bars WHERE date < ?1", [keep_from])?;
+        Ok(n)
+    }
+
+    pub fn vacuum(&mut self) -> Result<()> {
+        self.conn.execute("VACUUM", [])?;
+        Ok(())
+    }
+
     pub fn daily_bars_stats(&self) -> Result<(usize, usize, String, String)> {
         let (days, codes, first, last) = self.conn.query_row(
             "SELECT COUNT(DISTINCT date), COUNT(DISTINCT code),
@@ -1332,6 +1465,19 @@ CREATE TABLE IF NOT EXISTS tailpick_settles (
  low REAL NOT NULL, close REAL NOT NULL, pnl_pct REAL NOT NULL,
  computed_at TEXT NOT NULL, rule TEXT NOT NULL DEFAULT 'next_day'
 );
+CREATE TABLE IF NOT EXISTS pattern_signals (
+ id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+ date TEXT NOT NULL, code TEXT NOT NULL, name TEXT NOT NULL,
+ entry_price REAL NOT NULL, surge_date TEXT NOT NULL,
+ hold_days INTEGER NOT NULL DEFAULT 20,
+ UNIQUE(date, code)
+);
+CREATE TABLE IF NOT EXISTS pattern_settles (
+ pattern_id INTEGER PRIMARY KEY NOT NULL REFERENCES pattern_signals(id),
+ settle_date TEXT NOT NULL, close REAL NOT NULL, pnl_pct REAL NOT NULL,
+ computed_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pattern_signals_date ON pattern_signals(date);
 CREATE INDEX IF NOT EXISTS idx_tailpick_signals_date ON tailpick_signals(date);
 CREATE INDEX IF NOT EXISTS idx_tailpick_fills_signal ON tailpick_fills(signal_id);
 CREATE INDEX IF NOT EXISTS idx_stock_items_code ON stock_items(code);
@@ -1468,6 +1614,68 @@ mod tests {
             c_near_update_at: now,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn pattern_signals_settle_once_and_prune_keeps_the_tail() {
+        let dir = std::env::temp_dir().join(format!("sn-pat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut db = Database::open(&dir.join("p.db")).unwrap();
+        db.ensure_schema().unwrap();
+
+        let id = db
+            .upsert_pattern_signal(
+                "2026-12-04",
+                "600073",
+                "\u{5149}\u{660e}",
+                6.0,
+                "2026-11-20",
+                20,
+            )
+            .unwrap();
+        // Same (date, code) twice is one row, not two.
+        db.upsert_pattern_signal(
+            "2026-12-04",
+            "600073",
+            "\u{5149}\u{660e}",
+            6.1,
+            "2026-11-20",
+            20,
+        )
+        .unwrap();
+        let pending = db.pattern_unsettled().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, id);
+        assert!((pending[0].entry_price - 6.1).abs() < 1e-9);
+
+        db.insert_pattern_settle(id, "2027-01-05", 7.0, 14.0, "2027-01-05")
+            .unwrap();
+        assert!(db.pattern_unsettled().unwrap().is_empty());
+        let (trades, wins, avg) = db.pattern_stats().unwrap();
+        assert_eq!((trades, wins), (1, 1));
+        assert!((avg - 14.0).abs() < 1e-9);
+
+        // Pruning only touches daily_bars, and only what is older than the cut.
+        let day = |date: &str| DayBar {
+            code: "600073".into(),
+            name: "\u{5149}\u{660e}".into(),
+            date: date.into(),
+            open: 6.0,
+            high: 6.2,
+            low: 5.9,
+            close: 6.1,
+            volume: 1000,
+            amount: 6.1e3,
+        };
+        db.upsert_daily_bars(&[day("2025-01-02"), day("2026-12-04")])
+            .unwrap();
+        let n = db.prune_daily_bars("2026-01-01").unwrap();
+        assert_eq!(n, 1);
+        let (_, _, first, last) = db.daily_bars_stats().unwrap();
+        assert_eq!(
+            (first.as_str(), last.as_str()),
+            ("2026-12-04", "2026-12-04")
+        );
     }
 
     #[test]

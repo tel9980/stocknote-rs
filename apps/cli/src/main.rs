@@ -45,6 +45,7 @@ fn usage() {
     eprintln!("  stocknote tailpick-settle [--db PATH]  auto-record next-day result for every past signal");
     eprintln!("  stocknote tailpick-blacklist [--days N] [--out FILE]  fundamental landmines: loss warnings + lock-up expiries");
     eprintln!("  stocknote backup [--db PATH] [--out FILE]  consistent snapshot (VACUUM INTO); keeps the last 7 by default");
+    eprintln!("  stocknote db-prune [--keep-days=400] [--db PATH]  drop daily_bars older than N sessions, then VACUUM");
     eprintln!("  stocknote tailpick-horizons [--universe=N | --codes=A,B] [--from=] [--to=] [--hold=1,3,5,10]  same signals, different exits");
     eprintln!("  stocknote tailpick-tags [--universe=N | --codes=A,B] [--from=] [--to=] [--hold=1,3,5] [--split]  backtest the pipeline's quant tags; --split halves the window");
     eprintln!("  stocknote tailpick-tags ... [--flow]  add the three flow tags (主力大买/资金流出/高换手)");
@@ -492,6 +493,7 @@ fn run_with_args(args: Vec<String>) -> R {
                 }
             }
             let open_notional = db.tailpick_open_notional().unwrap_or(0.0);
+            let open_industries = db.tailpick_open_industries().unwrap_or_default();
             // Auto-settled results: the scoreboard that does not depend on
             // anyone remembering to record a fill.
             let settles: Vec<(f64, String)> = db
@@ -506,13 +508,28 @@ fn run_with_args(args: Vec<String>) -> R {
                     pending,
                     open_notional,
                     settles,
+                    open_industries,
                 }),
                 &run_date,
             );
             // 底部放量回踩 needs the whole market's finished bars, which only the
             // local warehouse has at 14:30 — hence the scan here rather than in
             // the pure analysis.
-            result.pattern_picks = stocknote_tailpick::pattern_picks(&db, 3);
+            let scan = stocknote_tailpick::pattern_scan(&db, 3);
+            result.pattern_note = scan.note.clone();
+            result.pattern_picks = scan.picks.clone();
+            // 形态票也要落库：不落库就永远只有「当时看起来不错」的印象，
+            // 20 个交易日后没人算得出它到底赚没赚。
+            for p in &scan.picks {
+                let _ = db.upsert_pattern_signal(
+                    &p.date,
+                    &p.code,
+                    &p.name,
+                    p.close,
+                    &p.surge_date,
+                    p.hold_days as i64,
+                );
+            }
             if !force {
                 let existing = db.list_tailpick_signals()?;
                 if existing.iter().any(|r| r.1 == result.date) {
@@ -1376,26 +1393,47 @@ fn run_with_args(args: Vec<String>) -> R {
             );
             for c in &checks {
                 let flag = match c.verdict.as_str() {
+                    "sealed" => "封涨停 买不进",
                     "chase" => "追高",
                     "fade" => "走弱",
                     _ => "正常",
                 };
+                let extra = match c.volume_ratio {
+                    Some(v) => format!("  量比 {v:.2}"),
+                    None => String::new(),
+                };
                 println!(
-                    "  {} {} 信号 {:.2} → 复核 {:.2}  {:+.2}%  {}",
-                    c.code, c.name, c.signal_price, c.check_price, c.drift_pct, flag
+                    "  {} {} 信号 {:.2} → 复核 {:.2}  {:+.2}%  {}  (当日 {:+.2}%){}",
+                    c.code,
+                    c.name,
+                    c.signal_price,
+                    c.check_price,
+                    c.drift_pct,
+                    flag,
+                    c.chg_pct,
+                    extra
                 );
+            }
+            let sealed: Vec<String> = checks
+                .iter()
+                .filter(|c| c.verdict == "sealed")
+                .map(|c| format!("{} {}", c.code, c.name))
+                .collect();
+            if !sealed.is_empty() {
+                // 封板的票漂移是 0.00%，比谁都「稳」，却是唯一买不进的。
+                println!("已封涨停（买不进）: {}", sealed.join("、"));
             }
             let warn = checks
                 .iter()
-                .filter(|c| c.verdict != "ok")
+                .filter(|c| c.verdict != "ok" && c.verdict != "sealed")
                 .map(|c| format!("{} {}", c.code, c.name))
                 .collect::<Vec<_>>();
-            if warn.is_empty() {
+            if warn.is_empty() && sealed.is_empty() {
                 println!(
                     "全部在 ±{:.1}% 内，按信号价执行即可",
                     stocknote_tailpick::CHECK_DRIFT_WARN
                 );
-            } else {
+            } else if !warn.is_empty() {
                 println!(
                     "偏离超过 ±{:.1}%: {}",
                     stocknote_tailpick::CHECK_DRIFT_WARN,
@@ -1587,6 +1625,22 @@ fn run_with_args(args: Vec<String>) -> R {
             }
             let n = stocknote_tailpick::settle_signals_with_rule(&db, rule)?;
             println!("settled {n} signal(s) rule={}", rule.as_str());
+            // 形态票是另一笔交易（持有 20 个交易日），单独结算、单独报数。
+            let today = stocknote_tailpick::today_iso();
+            match stocknote_tailpick::settle_patterns(&db, &today) {
+                Ok(pn) => {
+                    if pn > 0 || !db.pattern_unsettled().unwrap_or_default().is_empty() {
+                        let (t, w, avg) = db.pattern_stats().unwrap_or((0, 0, 0.0));
+                        println!(
+                            "PATTERN-STATS settled_now={pn} trades={t} wins={w} win_rate={:.1}% avg_return={:+.2}% hold={}d",
+                            if t > 0 { w as f64 / t as f64 * 100.0 } else { 0.0 },
+                            avg,
+                            stocknote_tailpick::PATTERN_HOLD_DAYS
+                        );
+                    }
+                }
+                Err(e) => println!("PATTERN-SETTLE failed: {e}"),
+            }
             let rows = db.list_tailpick_settles()?;
             if !rows.is_empty() {
                 let mut wins = 0usize;
@@ -1606,6 +1660,31 @@ fn run_with_args(args: Vec<String>) -> R {
                     rows.first().map(|r| r.rule.as_str()).unwrap_or("none")
                 );
             }
+        }
+        "db-prune" => {
+            // 日线仓库只为「近 N 个交易日的形态/回测」服务。再往前的数据没人
+            // 查，却让库涨到几百 MB —— 而它是可以每天重下的，删掉不心疼。
+            let mut db = Database::open(&path)?;
+            db.ensure_schema()?;
+            let keep_days: i64 = flag_value(&rest, "--keep-days")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(400);
+            let (_, _, _, last) = db.daily_bars_stats()?;
+            if last.is_empty() {
+                println!("db-prune: daily_bars is empty, nothing to do");
+                return Ok(());
+            }
+            let Some(keep_from) = stocknote_tailpick::sessions_before(&last, keep_days as usize)
+            else {
+                println!("db-prune: warehouse shorter than {keep_days} sessions, nothing to do");
+                return Ok(());
+            };
+            let n = db.prune_daily_bars(&keep_from)?;
+            db.vacuum()?;
+            let (days, codes, first, last2) = db.daily_bars_stats()?;
+            println!(
+                "db-prune: deleted {n} row(s) before {keep_from}; now {days} day(s) x {codes} code(s) {first}..{last2}"
+            );
         }
         "backup" => {
             // The settles table only exists locally — if this file dies, the

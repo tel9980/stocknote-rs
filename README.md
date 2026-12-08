@@ -164,9 +164,9 @@ stocknote serve --db /tmp/demo.db --port 8765
 
 所有 `/api/*` 在设置 token 后需带 `X-StockNote-Token` 头。
 
-## 数据库 schema（v15，10 表 + tailpick 3 表）
+## 数据库 schema（v15，10 表 + tailpick 3 表 + pattern 2 表）
 
-`tailpick_signals`（date+code 唯一，信号/闸门/止损规则/status）、`tailpick_fills`（signal_id→side/price/shares/date）与 `tailpick_settles`（signal_id 主键 → settle_date/open/high/low/close/pnl_pct）独立追加，不影响 stock_notes 老库兼容。
+`tailpick_signals`（date+code 唯一，信号/闸门/止损规则/status）、`tailpick_fills`（signal_id→side/price/shares/date）与 `tailpick_settles`（signal_id 主键 → settle_date/open/high/low/close/pnl_pct）独立追加，不影响 stock_notes 老库兼容。`pattern_signals` / `pattern_settles` 是形态票的独立账本：持有 20 个交易日，和尾盘那套不是同一笔交易，绝不混进尾盘统计。
 
 | 表 | 主键 | 关键字段 |
 |---|---|---|
@@ -179,6 +179,8 @@ stocknote serve --db /tmp/demo.db --port 8765
 | `note_assets` | id | 笔记内资产记录 |
 | `daily_bars` | code+date | 全市场日线仓库（来自通达信盘后包） |
 | `fund_flow` | code+date | 主力净流入（元）、换手率（%，缺数据为 NULL） |
+| `pattern_signals` | date+code | 形态票入场价、放量日、持有期 |
+| `pattern_settles` | pattern_id | 结算日、收盘、净收益% |
 
 约束：所有原本 TEXT 的价格/市值/PE/PB 字段保持 `Option<String>`（不转 f64，避免读老库时数值漂移）；bool 为 INTEGER 0/1；DateTime 为 INTEGER ms 或 DATETIME 文本。`ensure_schema()` 每次打开都跑 `IF NOT EXISTS`，可安全补齐老库缺的表；`user_version` 升至 14。
 
@@ -196,8 +198,9 @@ stocknote serve --db /tmp/demo.db --port 8765
 - `wasm`：浏览器引擎，报告日期从数据推导，缺省不再回退固定常量。
 - `tdx`：盘后包解析（.cod 名称 + .md1 数值，小端 f64）、按市场过滤代码、截断下限、404 视为非交易日。
 - `flow`：东财/新浪两种资金流载荷解析、secid 分市场、流通股本从市值/现价推导、换手率取第 61 字段。
+- `tailpick`（涨停可买性）：当日涨幅按昨收算、封板不入选、封板与零漂移分开判、腾讯原始行字段位置、跨日行业集中度、形态结算等不到期不记结果、仓库裁剪只动 daily_bars。
 
-合计 **116 个测试**（`cargo test --workspace`）。
+合计 **135 个测试**（`cargo test --workspace`）。
 
 ## 路线
 
@@ -530,3 +533,38 @@ stocknote tailpick-pattern --db data/tailpick.db --from=2026-06-01 --to=2026-12-
 所以：
 - 温度条留着，用来解释「为什么今天没信号」或「为什么最近信号少」，**不用来决定只做哪一类**；
 - 页面上写死了这个结论，免得以后自己或别人把它当择时信号用。
+
+## 2026-12-08：三只票全买不进，而页面说「漂移 0.00%，正常」
+
+这是本项目最难看的一次 bug，写在这里因为它同时暴露了三件事。
+
+当天 14:30 发了三只：603893 瑞芯微 243.06、002843 泰嘉股份 16.94、300686 智动力 17.13。14:55 复核跑完，前两只漂移 **+0.00%**，第三只 +1.17%。0.00% 看起来是「价格没动，最稳」，实际情况是：
+
+| 代码 | 昨收 | 现价 | 当日涨幅 | 信号价 | 14:55 |
+|---|---|---|---|---|---|
+| 603893 瑞芯微 | 220.96 | 243.06 | **+10.00%** | 243.06 | 封涨停 |
+| 002843 泰嘉股份 | 15.40 | 16.94 | **+10.00%** | 16.94 | 封涨停 |
+| 300686 智动力 | 15.32 | 17.34 | +12.92% | 17.13 | 20% 板，还能买 |
+
+**三只票没有一只能在信号价买到**，而页面当时的措辞是「全部在 ±1.5% 内，按信号价执行即可」。
+
+三个根因：
+
+1. **实盘和回测用的不是同一把尺子。** 回测里 `pct_change(bars[i-1].c, bars[i].c) >= limit - 0.2` 明确排除涨停买不进，实盘 `pick_stocks` 只查涨停池 `limitup_codes`——而涨停池是东财的接口，抓不到时它退化成空集，检查就静默失效。
+2. **封板在漂移上不可见。** 贴住涨停价的票漂移恒为 0，和「价格没动」长得一模一样。`classify_drift` 只看漂移，于是把最买不进的那一档判成了最没问题的那一档。
+3. **复核只取了价格。** 判封板需要涨停价和量比，模型层的 `Quote` 只有价格和市值。
+
+修法（都不依赖任何池子，只看个股自己的行情）：
+
+- `entry_chg_pct(bars)` = `(今收 / 昨收 - 1) × 100`，`is_at_limit_up(code, chg)` 用 `chg >= price_limit_pct(code) - 0.2`——**和回测同一个判据**。命中直接不选，且 `PickScan.at_limit` 会计数，页面能说「N 只已封板，已排除」。
+- `RawQuote` 直接解析腾讯原始行：`f[3]` 现价、`f[4]` 昨收、`f[47]` 涨停价、`f[49]` 量比。`check_verdict` 先判封板（`price >= limit_up - 0.001` → `sealed`），再判漂移。复核价那一列现在写「封涨停 243.06 买不进」，红色。
+- `fill_warnings` 产出人话：「2 只候选当日已到涨停板，按信号价买不进，已排除」/「今天 3 只全部当日涨幅 ≥7%，14:30 买入就是追高」，写进 `tailpick.json` 的 `warnings`，页面横幅第一句就是它。
+
+顺带把「同一天的钱押在一处」也补上：`cap_industry_with_open(picks, 2, open_industries)` 把**已经持有**的行业也算进来。金额上限只管钱，不管三只票是不是同一件事。
+
+还有两处「空列表不说话」的地方：
+
+- `pattern_note`：形态扫描现在会说明「扫了 5573 只、截至 2026-12-04，命中 56 只」或「本地日线仓库是空的（还没跑 tdx-sync）」。空列表和故障不再长得一样。
+- `history` + 页面累计曲线：每条已结算信号按结算日排开画成 SVG 折线。平均值会被一两笔极端交易骗，线能看出是不是靠一笔救回来的。
+
+形态票也落库了（`pattern_signals` / `pattern_settles`，持有 20 个交易日单独结算），`tailpick-settle` 会顺带打印 `PATTERN-STATS`。`db-prune --keep-days=400` 丢掉更老的日线再 VACUUM——那部分数据每天都能重下。

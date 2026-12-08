@@ -41,11 +41,43 @@ pub struct PatternPick {
 /// version was measured separately (`--lag=1`) and holds up — at 20 sessions it
 /// beat the baseline by 3.6pp in the first half and 3.0pp in the second.
 pub fn pattern_picks(db: &stocknote_db::Database, limit: usize) -> Vec<PatternPick> {
+    pattern_scan(db, limit).picks
+}
+
+/// 一次形态扫描的结果：票 + 一句说明。
+///
+/// 空列表本身不说明问题——「仓库没同步」「全市场今天真没有」「扫了 4000 只
+/// 一只没命中」是三件不同的事，页面上必须能分开。
+#[derive(Clone, Debug, Default)]
+pub struct PatternScan {
+    pub picks: Vec<PatternPick>,
+    pub note: String,
+    /// 扫描到的最后一个交易日（仓库的最新日期）。
+    pub as_of: String,
+}
+
+pub fn pattern_scan(db: &stocknote_db::Database, limit: usize) -> PatternScan {
     let cfg = BottomPullback::default();
     let hold_days = PATTERN_HOLD_DAYS;
+    let as_of = db
+        .daily_bars_stats()
+        .map(|(_, _, _, last)| last)
+        .unwrap_or_default();
     let Ok(codes) = db.daily_bar_codes(61) else {
-        return Vec::new();
+        return PatternScan {
+            picks: Vec::new(),
+            note: "本地日线仓库读不出来，形态扫描没跑".into(),
+            as_of,
+        };
     };
+    if codes.is_empty() {
+        return PatternScan {
+            picks: Vec::new(),
+            note: "本地日线仓库是空的（还没跑 tdx-sync），形态扫描没跑".into(),
+            as_of,
+        };
+    }
+    let scanned = codes.len();
     let mut out: Vec<PatternPick> = Vec::new();
     for code in codes {
         if !crate::is_tradable_board(&code) {
@@ -102,8 +134,51 @@ pub fn pattern_picks(db: &stocknote_db::Database, limit: usize) -> Vec<PatternPi
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.code.cmp(&b.code))
     });
+    let hits = out.len();
     out.truncate(limit);
-    out
+    PatternScan {
+        picks: out,
+        note: format!(
+            "扫了 {scanned} 只、截至 {as_of}，命中 {hits} 只{}",
+            if hits > limit {
+                format!("（取回踩最紧的 {limit} 只）")
+            } else {
+                String::new()
+            }
+        ),
+        as_of,
+    }
+}
+
+/// 结算到期的形态信号，返回结算条数。
+///
+/// 与回测同一口径：信号日收盘（加滑点）买入，持有 `hold_days` 个交易日后
+/// 收盘卖出，成本用 `net_return_pct`。日期不够（还没到期）就留着下次再算，
+/// 不提前记一个假结果。
+pub fn settle_patterns(db: &stocknote_db::Database, today: &str) -> Result<usize, String> {
+    let pending = db.pattern_unsettled().map_err(|e| e.to_string())?;
+    let mut done = 0usize;
+    for p in pending {
+        let Ok(rows) = db.daily_bars_for(&p.code, &p.date, "") else {
+            continue;
+        };
+        let Some(idx) = rows.iter().position(|b| b.date == p.date) else {
+            continue;
+        };
+        let target = idx + p.hold_days as usize;
+        let Some(exit) = rows.get(target) else {
+            continue;
+        };
+        if exit.date.as_str() > today {
+            continue;
+        }
+        let entry = rows[idx].close * (1.0 + crate::backtest::SLIPPAGE);
+        let pnl = crate::net_return_pct(entry, exit.close);
+        db.insert_pattern_settle(p.id, &exit.date, exit.close, pnl, today)
+            .map_err(|e| e.to_string())?;
+        done += 1;
+    }
+    Ok(done)
 }
 
 /// The surge day a given bar is pulling back from, if any.
@@ -335,5 +410,52 @@ mod tests {
             i,
             &BottomPullback::default()
         ));
+    }
+
+    #[test]
+    fn settle_waits_for_the_hold_to_elapse_then_records_the_real_exit() {
+        let dir = std::env::temp_dir().join(format!("sn-pat-settle-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut db = stocknote_db::Database::open(&dir.join("p.db")).unwrap();
+        db.ensure_schema().unwrap();
+        // 21 sessions: the pattern bar plus 20 forward bars to settle into.
+        let dates: Vec<String> = (1..=21).map(|d| format!("2026-11-{d:02}")).collect();
+        let rows: Vec<stocknote_db::DayBar> = dates
+            .iter()
+            .enumerate()
+            .map(|(i, d)| stocknote_db::DayBar {
+                code: "600073".into(),
+                name: "\u{5149}\u{660e}".into(),
+                date: d.clone(),
+                open: 6.0,
+                high: 6.2,
+                low: 5.9,
+                close: 6.0 + i as f64 * 0.1,
+                volume: 1000,
+                amount: 6.0e3,
+            })
+            .collect();
+        db.upsert_daily_bars(&rows).unwrap();
+        db.upsert_pattern_signal(
+            &dates[0],
+            "600073",
+            "\u{5149}\u{660e}",
+            6.0,
+            "2026-10-20",
+            20,
+        )
+        .unwrap();
+
+        // Not due yet: nothing is recorded rather than a fake result.
+        assert_eq!(settle_patterns(&db, &dates[19]).unwrap(), 0);
+        assert_eq!(db.pattern_unsettled().unwrap().len(), 1);
+
+        assert_eq!(settle_patterns(&db, &dates[20]).unwrap(), 1);
+        assert!(db.pattern_unsettled().unwrap().is_empty());
+        let (trades, wins, avg) = db.pattern_stats().unwrap();
+        assert_eq!((trades, wins), (1, 1));
+        // entry = 6.0 * (1 + slippage), exit = 8.0 at the 20th bar.
+        // entry 6.0×(1+滑点), exit 8.0 at the 20th bar, minus the usual fees.
+        assert!((30.0..35.0).contains(&avg), "avg={avg}");
     }
 }
