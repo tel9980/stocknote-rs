@@ -1,6 +1,15 @@
 /*
   X-Content-Type-Options: nosniff
-  Cache-Control: public, max-age=3600
+
+# The shell must revalidate: UI fixes have to reach the browser on the next
+# reload instead of hiding behind an hour of edge/browser cache. Do not put a
+# global Cache-Control on /* — it concatenates with the rules below and leaves
+# two conflicting max-age values on the same response.
+/
+  Cache-Control: public, max-age=0, must-revalidate
+
+/index.html
+  Cache-Control: public, max-age=0, must-revalidate
 
 /review_engine.wasm
   Content-Type: application/wasm

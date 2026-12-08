@@ -97,7 +97,7 @@
     </div>
   </div>
 </div>
-<div id="tp-todo" style="display:none;margin:10px 0;padding:10px 12px;border-radius:6px;background:#e8f4fd;border-left:4px solid #1976d2;font-size:14px;line-height:1.6"></div>
+<div id="tp-todo" style="display:none;margin:10px 0;padding:10px 12px;border-radius:6px;background:#12233a;border:1px solid #24456e;border-left:4px solid #4da3ff;color:#d7e6fb;font-size:14px;line-height:1.6"></div>
 <div id="tp-gate" class="gate" style="display:none"></div>
 <div id="tp-empty" class="empty">暂无信号</div>
 <div id="tp-data" style="display:none">
@@ -109,9 +109,9 @@
     <label>选股 <span style="font-weight:400;color:#888">— 买入价/卖出价 直接在这一列填，回车保存（只存在本机浏览器）</span></label>
     <div style="margin:0 0 8px"><button id="btn-tp-export" class="ghost" type="button">导出成交记录 CSV</button> <button id="btn-tp-clear" class="ghost" type="button">清空本机成交记录</button></div>
     <div class="status" style="margin:-4px 0 8px;color:#888">导出后在本机跑 <code>stocknote tailpick-import-fills --file 成交记录_YYYY-MM-DD.csv</code>，把浏览器里的成交价并进数据库，统计/回测/导出就都认它了（重复导入不会重复记账）。</div>
-    <div id="tp-black" style="margin:10px 0;padding:8px 10px;background:#fff8e1;border-left:3px solid #f9a825;font-size:13px;display:none"></div>
-    <div id="tp-pattern" style="margin:10px 0;padding:8px 10px;background:#eef4ff;border-left:3px solid #3b6fd4;font-size:13px;display:none"></div>
-    <div id="tp-heat" style="margin:10px 0;padding:8px 10px;background:#f3e5f5;border-left:3px solid #8e24aa;font-size:13px;display:none"></div>
+    <div id="tp-black" style="margin:10px 0;padding:8px 10px;background:#2a2210;border:1px solid #4a3c14;border-left:3px solid #f9a825;color:#f0dcae;font-size:13px;display:none"></div>
+    <div id="tp-pattern" style="margin:10px 0;padding:8px 10px;background:#131f36;border:1px solid #24395c;border-left:3px solid #5b8ee8;color:#cfdcf5;font-size:13px;display:none"></div>
+    <div id="tp-heat" style="margin:10px 0;padding:8px 10px;background:#251a2c;border:1px solid #452a52;border-left:3px solid #b060c8;color:#e6d3ec;font-size:13px;display:none"></div>
     <div style="overflow-x:auto"><table id="tp-picks"><thead><tr><th>编号</th><th>代码</th><th>名称</th><th>板块</th><th>信号价</th><th>评分</th><th>信号</th><th>买入条件</th><th>证伪条件</th><th>状态</th><th>买入价</th><th>卖出价</th><th>盈亏%</th><th>持有</th><th>止损</th><th>建议股数</th><th>复核价</th></tr></thead><tbody></tbody></table></div>
   </div>
   <div class="card">
@@ -333,7 +333,18 @@ document.getElementById('tab-fupan').onclick=()=>showTab('fupan');
 document.getElementById('tab-tailpick').onclick=()=>showTab('tailpick');
 document.getElementById('tp-refresh').onclick=loadTailpick;
 function tpVal(v){ return (v===null||v===undefined||v==='')?'-':String(v); }
-function tpNum(v){ return (typeof v==='number'?String(v):tpVal(v)); }
+// Round to 2 decimals so the page never shows float tails like
+// 15.7595999999999999 or 85.2310272 — a price is only meaningful to the fen.
+function tpNum(v){
+  if(typeof v!=='number') return tpVal(v);
+  if(!isFinite(v)) return '-';
+  return String(Math.round(v*100)/100);
+}
+// Percent with an explicit sign, used for index/sector moves.
+function tpPct(v){
+  if(typeof v!=='number'||!isFinite(v)) return '—';
+  return (v>0?'+':'')+v.toFixed(2)+'%';
+}
 function tpCell(text,cls){
   const td=document.createElement('td'); td.textContent=text;
   if(cls) td.className=cls;
@@ -486,7 +497,7 @@ function renderPattern(d){
   box.appendChild(ul);
   const note=document.createElement('div');
   note.style.marginTop='4px';
-  note.style.color='#555';
+  note.style.color='#93a3bd';
   note.textContent='口径：昨天的日线里出现「底部 + 放量上攻 + 缩量回踩到放量日起点、没破其最低」。全市场回测 2026-06~12 分半两段都比基线强（20 日：+3.6pp / +3.0pp）。';
   box.appendChild(note);
 }
@@ -507,7 +518,7 @@ function renderBlacklist(d){
   box.appendChild(head);
   const fmt=r=>tpVal(r.code)+' '+tpVal(r.name)+'：'+(r.reasons||[]).join('；');
   const ul=document.createElement('div');
-  ul.style.cssText='margin-top:4px;color:#7a5c00';
+  ul.style.cssText='margin-top:4px;color:#e6c169';
   ul.textContent=(hard.length?'[已排除] '+hard.slice(0,6).map(fmt).join('　|　')+(hard.length>6?'　…':''):'')
     +(hard.length&&soft.length?'　':'' )
     +(soft.length?'[仅提示] '+soft.slice(0,4).map(fmt).join('　|　')+(soft.length>4?'　…':''):'');
@@ -526,14 +537,14 @@ function renderHeat(d){
   head.textContent='策略温度（近 '+tpVal(h.lookback)+' 个交易日，持有 '+tpVal(h.hold_days)+' 天）';
   box.appendChild(head);
   const line=document.createElement('div');
-  line.style.cssText='margin-top:4px;color:#4a148c';
+  line.style.cssText='margin-top:4px;color:#d9a6e8';
   line.textContent=rows.map(r=>{
     const v=Number(r.avg_return);
     return String(r.strategy).replace(/^s\d /,'')+' '+(v>0?'+':'')+v.toFixed(2)+'%';
   }).join('　|　')+(h.verdict?'　→　'+h.verdict:'');
   box.appendChild(line);
   const note=document.createElement('div');
-  note.style.cssText='margin-top:3px;color:#7b1fa2;font-size:12px';
+  note.style.cssText='margin-top:3px;color:#b98fd0;font-size:12px';
   note.textContent='动量类和反转类轮流有效，互斥。这里只说明最近哪类在起作用，不代表接下来还是它——已回测验证：只做领先那一类，每笔反而差 0.2–0.8pp（胜率 38–42% vs 45%），所以它只是上下文，别当过滤器。';
   box.appendChild(note);
 }
@@ -559,8 +570,18 @@ function renderTailpick(d){
   }
   if(Array.isArray(gate.indices)&&gate.indices.length){
     const line=document.createElement('div'); line.style.fontSize='12px'; line.style.marginTop='4px';
-    line.textContent=gate.indices.map(i=>`${tpVal(i.name)} ${tpNum(i.last)} (${tpNum(i.chg)}%)`).join(' ｜ ')+
-      (gate.up!=null||gate.down!=null?`　涨 ${tpVal(gate.up)} / 跌 ${tpVal(gate.down)}`:'');
+    // The feed only publishes the day's move, not the index level, so print the
+    // level only when the payload actually carries one — never a bare "-".
+    gate.indices.forEach(function(i,idx){
+      if(idx) line.appendChild(document.createTextNode(' ｜ '));
+      line.appendChild(document.createTextNode(tpVal(i.name)+' '));
+      if(typeof i.last==='number'&&isFinite(i.last)) line.appendChild(document.createTextNode(tpNum(i.last)+' '));
+      const span=document.createElement('span');
+      span.textContent='('+tpPct(i.chg)+')';
+      if(typeof i.chg==='number'&&isFinite(i.chg)) span.className=i.chg>=0?'up':'down';
+      line.appendChild(span);
+    });
+    if(gate.up!=null||gate.down!=null) line.appendChild(document.createTextNode(`　涨 ${tpVal(gate.up)} / 跌 ${tpVal(gate.down)}`));
     g.appendChild(line);
   }
   g.classList.toggle('ok',gate.ok===true);
