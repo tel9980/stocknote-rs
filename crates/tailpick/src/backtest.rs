@@ -561,6 +561,8 @@ where
         bars_of,
         &|_, _| false,
         &analyze_signals,
+        "",
+        "",
     )
 }
 
@@ -577,7 +579,17 @@ pub fn run_horizon_matrix_with_veto<F>(
 where
     F: Fn(&str) -> Option<Vec<stocknote_review::Bar>>,
 {
-    run_horizon_inner(codes, from, to, holds, bars_of, veto, &analyze_signals)
+    run_horizon_inner(
+        codes,
+        from,
+        to,
+        holds,
+        bars_of,
+        veto,
+        &analyze_signals,
+        "",
+        "",
+    )
 }
 
 /// The default signal source: the ported engine, one label per strategy it
@@ -629,6 +641,7 @@ pub fn midpoint_of(from: &str, to: &str) -> Option<String> {
 
 /// Horizon test for an arbitrary pattern: same baselines, same fill rules, same
 /// split discipline — only the signal source differs.
+#[allow(clippy::too_many_arguments)]
 fn run_horizon_inner<F>(
     codes: &[String],
     from: &str,
@@ -637,6 +650,8 @@ fn run_horizon_inner<F>(
     bars_of: &F,
     veto: &dyn Fn(&str, &str) -> bool,
     signal_of: &SignalFn<'_>,
+    sig_from: &str,
+    sig_to: &str,
 ) -> Vec<HorizonRow>
 where
     F: Fn(&str) -> Option<Vec<stocknote_review::Bar>>,
@@ -665,10 +680,20 @@ where
         let longest = holds.iter().copied().max().unwrap_or(1);
 
         for i in 61..bars.len().saturating_sub(1) {
+            // `from`/`to` gate the **exit** date, which is what "这段时间实现
+            // 了多少收益" means. Out-of-sample work needs the opposite gate —
+            // "这段时间发出的信号后来怎么样" — so `sig_from`/`sig_to` pin the
+            // signal date, and the baseline is pinned the same way. Otherwise
+            // the two columns would be measuring different populations.
+            let sig_ok = (sig_from.is_empty() || bars[i].d.as_str() >= sig_from)
+                && (sig_to.is_empty() || bars[i].d.as_str() <= sig_to);
             // Baseline: the same exit rule with no signal at all, so a
             // horizon that merely rides the sample's drift cannot pose as a
             // discovery.
             for h in holds {
+                if !sig_ok {
+                    continue;
+                }
                 let j = i + h;
                 if j < bars.len() {
                     let d = bars[j].d.as_str();
@@ -683,6 +708,9 @@ where
 
             if i + longest >= bars.len() && longest > 1 {
                 // Still allow the shorter horizons to score this bar.
+            }
+            if !sig_ok {
+                continue;
             }
             let sigs = signal_of(code, &bars, i);
             if sigs.is_empty() {
@@ -787,6 +815,29 @@ pub fn run_pattern_horizons<F>(
 where
     F: Fn(&str) -> Option<Vec<stocknote_review::Bar>>,
 {
+    run_pattern_horizons_window(codes, from, to, holds, bars_of, pattern, "", "")
+}
+
+/// Same as [`run_pattern_horizons`], but pins the **signal** date to
+/// `[sig_from, sig_to]` while letting the exits run past `to`.
+///
+/// This is the only honest way to do out-of-sample work: a pattern defined on
+/// 2026-06~12 has to be tested on signals it never saw, and gating on the exit
+/// date would quietly let a December signal into an "April" sample.
+#[allow(clippy::too_many_arguments)]
+pub fn run_pattern_horizons_window<F>(
+    codes: &[String],
+    from: &str,
+    to: &str,
+    holds: &[usize],
+    bars_of: &F,
+    pattern: &Pattern<'_>,
+    sig_from: &str,
+    sig_to: &str,
+) -> Vec<HorizonRow>
+where
+    F: Fn(&str) -> Option<Vec<stocknote_review::Bar>>,
+{
     let lab = pattern.label.to_string();
     let lag = pattern.lag;
     let fires = pattern.fires;
@@ -804,6 +855,8 @@ where
                 Vec::new()
             }
         },
+        sig_from,
+        sig_to,
     )
 }
 

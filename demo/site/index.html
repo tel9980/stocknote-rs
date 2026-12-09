@@ -108,7 +108,12 @@
   <div class="card">
     <label>选股 <span style="font-weight:400;color:#888">— 买入价/卖出价 直接在这一列填，回车保存（只存在本机浏览器）</span></label>
     <div style="margin:0 0 8px"><button id="btn-tp-export" class="ghost" type="button">导出成交记录 CSV</button> <button id="btn-tp-clear" class="ghost" type="button">清空本机成交记录</button></div>
+    <div style="margin:0 0 8px;font-size:12px;color:#93a3bd">
+      本地服务 <input id="tp-api-base" type="text" placeholder="http://127.0.0.1:8787" style="width:190px;padding:2px 4px">
+      <span id="tp-api-state"></span>
+    </div>
     <div class="status" style="margin:-4px 0 8px;color:#888">导出后在本机跑 <code>stocknote tailpick-import-fills --file 成交记录_YYYY-MM-DD.csv</code>，把浏览器里的成交价并进数据库，统计/回测/导出就都认它了（重复导入不会重复记账）。</div>
+    <div id="tp-funnel" style="margin:6px 0 0;font-size:12px;color:#8fa1bd;display:none"></div>
     <div id="tp-black" style="margin:10px 0;padding:8px 10px;background:#2a2210;border:1px solid #4a3c14;border-left:3px solid #f9a825;color:#f0dcae;font-size:13px;display:none"></div>
     <div id="tp-pattern" style="margin:10px 0;padding:8px 10px;background:#131f36;border:1px solid #24395c;border-left:3px solid #5b8ee8;color:#cfdcf5;font-size:13px;display:none"></div>
     <div id="tp-history" style="margin:10px 0;padding:8px 10px;background:#101a2b;border:1px solid #22334d;border-left:3px solid #2e7d32;color:#cfdcf5;font-size:12px;display:none"></div>
@@ -362,30 +367,116 @@ function tpFillRows(tableId,items,cols){
     tb.appendChild(tr);
   }
 }
-// ── 成交价（本机保存）──
-// The site is static, so fills live in localStorage: per-browser, no account.
-// The CLI writes the same numbers into tailpick_fills when you are at a terminal.
+// ── 成交价 ──
+// 页面是静态的，成交默认只存在 localStorage；但只要本机的 tailpick-serve 开着，
+// 就同时写进数据库的 tailpick_fills。这不是「多存一份」——跨日仓位上限和跨日
+// 行业上限读的就是那张表，只在浏览器里填，那两道闸门永远是 0，等于没装。
 const FILL_KEY='stocknote.tp_fills';
+const FILL_API_KEY='stocknote.tp_api';
+const FILL_API_DEFAULT='http://127.0.0.1:8787';
 let lastTailpick=null;
+let fillApiState='';   // '' | 'ok' | 'offline'
+function tpApiBase(){
+  try{ const v=localStorage.getItem(FILL_API_KEY); return v==null?FILL_API_DEFAULT:v; }catch(e){ return FILL_API_DEFAULT; }
+}
+function tpSetApiBase(v){
+  try{ localStorage.setItem(FILL_API_KEY,v.trim()); }catch(e){}
+  fillApiState=''; tpLoadFills();
+}
 function tpFills(){ try{ return JSON.parse(localStorage.getItem(FILL_KEY)||'{}'); }catch(e){ return {}; } }
 function tpFillOf(id){ return tpFills()[String(id)]||{}; }
+function tpSaveFills(all){ try{ localStorage.setItem(FILL_KEY,JSON.stringify(all)); }catch(e){} }
 function tpSetFill(id,field,val){
   const all=tpFills(), k=String(id), cur=all[k]||{};
   const num=parseFloat(val);
   if(isFinite(num)&&num>0) cur[field]=num; else delete cur[field];
   if(Object.keys(cur).length) all[k]=cur; else delete all[k];
-  try{ localStorage.setItem(FILL_KEY,JSON.stringify(all)); }catch(e){}
+  tpSaveFills(all);
+  tpPushFill(id,field,cur);
   return cur;
+}
+// 把一次编辑推给本地库。失败不算错：可能是没开本地服务，也可能只填了卖出价
+// 还没填买入价（库里会拒绝没有买入的卖出）。状态写进提示，不弹窗。
+function tpPushFill(id,field,cur){
+  const base=tpApiBase();
+  if(!base) return;
+  const price=cur&&cur[field];
+  if(!(price>0)) return;
+  const p=(lastTailpick&&lastTailpick.picks||[]).find(x=>String(x.signal_id)===String(id))||{};
+  const body={
+    signal_id:Number(id),
+    side:field,
+    price:Number(price),
+    shares:Number(p.suggested_shares||0),
+    date:field==='buy'?(p.date||new Date().toISOString().slice(0,10)):new Date().toISOString().slice(0,10)
+  };
+  fetch(base+'/api/tailpick/fills',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
+    .then(r=>{ fillApiState=r.ok?'ok':'offline'; tpPaintApiState(); })
+    .catch(()=>{ fillApiState='offline'; tpPaintApiState(); });
+}
+// 反过来：本地库里已有的成交覆盖 localStorage。浏览器清缓存不该把仓位一起清掉。
+function tpLoadFills(){
+  const base=tpApiBase();
+  if(!base){ tpPaintApiState(); return; }
+  fetch(base+'/api/tailpick/fills')
+    .then(r=>r.ok?r.json():null)
+    .then(d=>{
+      if(!d||!Array.isArray(d.fills)){ fillApiState='offline'; tpPaintApiState(); return; }
+      const all={};
+      for(const f of d.fills){
+        const k=String(f.signal_id), cur=all[k]||{};
+        cur[f.side]=f.price;
+        all[k]=cur;
+      }
+      tpSaveFills(all);
+      fillApiState='ok'; tpPaintApiState();
+      if(lastTailpick) renderTailpick(lastTailpick);
+    })
+    .catch(()=>{ fillApiState='offline'; tpPaintApiState(); });
+}
+function tpPaintApiState(){
+  const el=document.getElementById('tp-api-state');
+  if(!el) return;
+  el.textContent = fillApiState==='ok'
+    ? '成交已写入本地库（跨日仓位/行业上限生效）'
+    : fillApiState==='offline'
+      ? '本地服务没连上：成交只存在这个浏览器里，跨日风控不生效'
+      : '成交会同时写入本地库';
+  el.style.color = fillApiState==='offline' ? '#f0a05a' : '#93a3bd';
 }
 function tpPriceInput(id,field,val){
   const inp=document.createElement('input');
   inp.type='number'; inp.step='0.01'; inp.min='0'; inp.style.cssText='width:78px;padding:2px 4px';
   inp.value=val==null?'':String(val);
   inp.placeholder='填成交价';
-  inp.title='填完按回车或点别处保存（只存在本机浏览器）';
+  inp.title='填完按回车或点别处保存；本机服务开着时会写进数据库';
   inp.onchange=()=>{ tpSetFill(id,field,inp.value); renderTailpick(lastTailpick); };
   return inp;
 }
+// 漏斗：把「今天为什么只有这几只」摊开。没有这行字，少票就只能是玄学——
+// 是板块里没票、还是信号少、还是被风控拦光了，看代码才知道。
+function renderFunnel(d){
+  const el=document.getElementById('tp-funnel');
+  if(!el) return;
+  const f=d&&d.scan;
+  if(!f||!f.members){ el.style.display='none'; el.textContent=''; return; }
+  const parts=['扫描 '+tpNum(f.members)+' 行成分股'];
+  const step=(v,label)=>{ if(v>0) parts.push('−'+tpNum(v)+' '+label); };
+  step(f.untradable,'板块/ST/退市');
+  step(f.blacklisted,'排雷');
+  step(f.no_bars,'无可用K线');
+  step(f.no_signal,'无信号');
+  step(f.at_limit,'已涨停');
+  step(f.second_in_sector,'同板块只取一只');
+  step(f.deduped,'同板块/同行业');
+  step(f.over_max,'超只数上限');
+  step(f.over_exposure,'超总仓位');
+  step(f.over_industry,'超行业上限');
+  parts.push('→ 出 '+(Array.isArray(d.picks)?d.picks.length:0)+' 只');
+  el.textContent=parts.join('  ');
+  el.style.display='block';
+}
+
 function renderPicks(picks){
   const tb=document.querySelector('#tp-picks tbody'); tb.textContent='';
   if(!Array.isArray(picks)||!picks.length){
@@ -497,7 +588,18 @@ function renderPattern(d){
   const box=document.getElementById('tp-pattern');
   const rows=Array.isArray(d.pattern_picks)?d.pattern_picks:[];
   const note=typeof d.pattern_note==='string'?d.pattern_note:'';
+  const verdict=typeof d.pattern_verdict==='string'?d.pattern_verdict:'';
   box.textContent='';
+  // 样本外否掉的形态：把票发出去就是在误导人。扫描结果留在数据里供复检，
+  // 页面上只写结论。
+  if(d.pattern_publishable===false){
+    box.style.display='';
+    const t=document.createElement('div');
+    t.style.color='#93a3bd';
+    t.textContent='底部放量回踩：这个形态不发候选。'+(verdict||'')+(note?'（'+note+'）':'');
+    box.appendChild(t);
+    return;
+  }
   if(!rows.length){
     // 「仓库没同步」和「今天真没有」是两件事，空着不说明等于把故障藏起来。
     if(!note){ box.style.display='none'; return; }
@@ -525,7 +627,7 @@ function renderPattern(d){
   const capNote=document.createElement('div');
   capNote.style.marginTop='4px';
   capNote.style.color='#93a3bd';
-  capNote.textContent='口径：昨天的日线里出现「底部 + 放量上攻 + 缩量回踩到放量日起点、没破其最低」。全市场回测 2026-06~12 分半两段都比基线强（20 日：+3.6pp / +3.0pp）。'
+  capNote.textContent='口径：昨天的日线里出现「底部 + 放量上攻 + 缩量回踩到放量日起点、没破其最低」。'
     + (typeof d.pattern_note==='string'&&d.pattern_note?'（'+d.pattern_note+'）':'');
   box.appendChild(capNote);
 }
@@ -689,6 +791,7 @@ function renderTailpick(d){
       tr.appendChild(td); tb.appendChild(tr); }
   }else{
     renderPicks(d.picks);
+    renderFunnel(d);
   }
   const s=d.stats||{};
   // Two scoreboards, because they answer different questions:
@@ -743,6 +846,15 @@ async function fetchJson(url,ms=6000){
 }
 async function loadTailpick(){
   const st=document.getElementById('tp-status'); st.textContent='加载中…';
+  // 先把本地库里的成交拉回来（清缓存不该把仓位一起清掉），再渲染。
+  const apiBase=document.getElementById('tp-api-base');
+  if(apiBase && apiBase.value===undefined) apiBase.value='';
+  if(apiBase && !apiBase.dataset.bound){
+    apiBase.dataset.bound='1';
+    apiBase.value=tpApiBase();
+    apiBase.onchange=()=>tpSetApiBase(apiBase.value);
+  }
+  tpLoadFills();
   // The ag.1211.cc.cd mirror syncs with a lag, so ask both and keep whichever
   // is newer instead of trusting source order.
   let d=null,err=null;

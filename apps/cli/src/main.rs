@@ -155,6 +155,12 @@ fn sample_codes(rest: &[String], default_n: usize) -> Vec<String> {
 }
 
 /// Read every series once, for warehouse-backed runs.
+/// 从本地日线仓库取出可用的日线序列。
+///
+/// 仓库是通达信盘后包，**不复权**，而且混着除权日（名字带 DR/XR/XD，价格腰斩
+/// 三到四成）、退市整理期（单日 −90%）、停牌行（成交量为 0、开高低填 0）。
+/// 直接拿来回测等于让「跌到新低」的判据被除权反复触发，所以统一过一遍
+/// [`stocknote_tailpick::usable_bars`]：在除权断点处切段、只留最后一段。
 fn warehouse_bars(
     db: &Database,
     codes: &[String],
@@ -166,19 +172,21 @@ fn warehouse_bars(
             if rows.len() < 61 {
                 return None;
             }
-            Some((
-                code.clone(),
-                rows.iter()
-                    .map(|b| stocknote_review::Bar {
-                        d: b.date.clone(),
-                        o: b.open,
-                        h: b.high,
-                        l: b.low,
-                        c: b.close,
-                        v: b.volume as f64,
-                    })
-                    .collect(),
-            ))
+            let raw: Vec<stocknote_tailpick::RawBar> = rows
+                .iter()
+                .map(|b| {
+                    (
+                        b.date.clone(),
+                        b.name.clone(),
+                        b.open,
+                        b.high,
+                        b.low,
+                        b.close,
+                        b.volume,
+                    )
+                })
+                .collect();
+            Some((code.clone(), stocknote_tailpick::usable_bars(&raw, 61)?))
         })
         .collect()
 }
@@ -517,6 +525,8 @@ fn run_with_args(args: Vec<String>) -> R {
             // the pure analysis.
             let scan = stocknote_tailpick::pattern_scan(&db, 3);
             result.pattern_note = scan.note.clone();
+            result.pattern_verdict = scan.verdict.clone();
+            result.pattern_publishable = scan.publishable;
             result.pattern_picks = scan.picks.clone();
             // 形态票也要落库：不落库就永远只有「当时看起来不错」的印象，
             // 20 个交易日后没人算得出它到底赚没赚。
@@ -1079,19 +1089,55 @@ fn run_with_args(args: Vec<String>) -> R {
                 cfg.surge_mult,
                 cfg.pullback_tol
             );
-            let mut windows: Vec<(String, String, String)> =
-                vec![("全窗口".into(), from.clone(), to.clone())];
+            // `--sig-from/--sig-to` 把「信号发出日」钉在窗口里，出场可以跑到 `to`
+            // 之后。样本外检验只能这么做：一个在 6~12 月定义出来的形态，必须拿去
+            // 测它没见过的信号；按出场日筛会让 12 月的信号混进「4 月」的样本。
+            let sig_from = flag_value(&rest, "--sig-from").unwrap_or_default();
+            let sig_to = flag_value(&rest, "--sig-to").unwrap_or_default();
+            if !sig_from.is_empty() || !sig_to.is_empty() {
+                println!("SIGNAL WINDOW {} .. {}", sig_from, sig_to);
+            }
+            // 分半点跟着信号窗口走，否则一半会永远空着。
+            let split_src = if sig_from.is_empty() && sig_to.is_empty() {
+                (from.clone(), to.clone())
+            } else {
+                (
+                    if sig_from.is_empty() {
+                        from.clone()
+                    } else {
+                        sig_from.clone()
+                    },
+                    if sig_to.is_empty() {
+                        to.clone()
+                    } else {
+                        sig_to.clone()
+                    },
+                )
+            };
+            let mut windows: Vec<(String, String, String, String, String)> = vec![(
+                "全窗口".into(),
+                from.clone(),
+                to.clone(),
+                sig_from.clone(),
+                sig_to.clone(),
+            )];
             if rest.iter().any(|a| a == "--split") {
-                if let Some(mid) = stocknote_tailpick::midpoint_of(&from, &to) {
+                if let Some(mid) = stocknote_tailpick::midpoint_of(&split_src.0, &split_src.1) {
                     windows = vec![
-                        ("前半".into(), from.clone(), mid.clone()),
-                        ("后半".into(), mid, to.clone()),
+                        (
+                            "前半".into(),
+                            from.clone(),
+                            to.clone(),
+                            split_src.0.clone(),
+                            mid.clone(),
+                        ),
+                        ("后半".into(), from.clone(), to.clone(), mid, split_src.1),
                     ];
                 }
             }
-            for (name, wf, wt) in &windows {
-                let rows = stocknote_tailpick::run_pattern_horizons(
-                    &codes, wf, wt, &holds, &bars_of, &pattern,
+            for (name, wf, wt, sf, st) in &windows {
+                let rows = stocknote_tailpick::run_pattern_horizons_window(
+                    &codes, wf, wt, &holds, &bars_of, &pattern, sf, st,
                 );
                 for r in rows.iter().filter(|r| r.strategy == label) {
                     println!(

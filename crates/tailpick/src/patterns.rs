@@ -10,11 +10,29 @@ use stocknote_review::Bar;
 
 /// The measured holding period for 底部放量回踩, in sessions.
 ///
-/// 20, not 10: the edge grew with the horizon (hold=20 beat the baseline by
-/// 4.5pp / 2.2pp across the two halves, hold=10 by 1.4pp / 0.5pp) and hold=5
-/// flipped sign. A pattern that needs three weeks to pay is a different trade
-/// from a 尾盘 scalp, and it is labelled as such.
+/// 20, not 10: on the window the pattern was defined on, the edge grew with the
+/// horizon. That number is kept so the pattern can be re-measured against the
+/// same rule — **not** because the pattern is shippable, see
+/// [`PATTERN_VERDICT`].
 pub const PATTERN_HOLD_DAYS: u32 = 20;
+
+/// 这个形态在样本外被否掉了，结论写在这里，页面上也这么写。
+///
+/// 定义窗口（信号日 2026-06-01~12-04）里它确实比基线强：20 日 +2.07pp /
+/// +3.18pp，参数网格 18/18 为正。但那是**同一份数据上调出来的**，说明不了任何
+/// 问题。仓库补到 2025-11 之后终于有了没参与定义的样本：信号日
+/// 2026-01-01~05-31，137 笔持有 20 日 **−6.35%**，同期基线 −0.79%，
+/// **差 5.56pp**；把 near_low × surge_mult 九组参数全试一遍，**9/9 全负**
+/// （−2.2pp ~ −6.1pp）。
+///
+/// 也就是说：它只在「暴跌之后的反弹段」赚钱，在震荡/阴跌里就是接刀。这和
+/// s1/s3（动量）与 s4（反转）互斥是同一条规律——本项目第 6 个「测完发现
+/// 不该做」的东西。
+pub const PATTERN_VERDICT: &str =
+    "样本外已否掉：信号日 2026-04~05 的 137 笔持有 20 日 −6.35%（同期基线 −0.79%，差 5.56pp），参数网格 9/9 全负。只在暴跌后的反弹段赚钱，其余时候是接刀。";
+
+/// 形态候选**不发布**。留着扫描和结算代码，是为了下次还能用同一把尺子复检。
+pub const PATTERN_PUBLISHABLE: bool = false;
 
 /// One name the pattern flagged, with the numbers that made it a candidate so
 /// the pick can be audited instead of trusted.
@@ -54,6 +72,10 @@ pub struct PatternScan {
     pub note: String,
     /// 扫描到的最后一个交易日（仓库的最新日期）。
     pub as_of: String,
+    /// 样本外结论，见 [`PATTERN_VERDICT`]。
+    pub verdict: String,
+    /// 是否值得作为候选发出去。目前是 `false`——见 [`PATTERN_VERDICT`]。
+    pub publishable: bool,
 }
 
 pub fn pattern_scan(db: &stocknote_db::Database, limit: usize) -> PatternScan {
@@ -68,6 +90,8 @@ pub fn pattern_scan(db: &stocknote_db::Database, limit: usize) -> PatternScan {
             picks: Vec::new(),
             note: "本地日线仓库读不出来，形态扫描没跑".into(),
             as_of,
+            verdict: PATTERN_VERDICT.into(),
+            publishable: PATTERN_PUBLISHABLE,
         };
     };
     if codes.is_empty() {
@@ -75,6 +99,8 @@ pub fn pattern_scan(db: &stocknote_db::Database, limit: usize) -> PatternScan {
             picks: Vec::new(),
             note: "本地日线仓库是空的（还没跑 tdx-sync），形态扫描没跑".into(),
             as_of,
+            verdict: PATTERN_VERDICT.into(),
+            publishable: PATTERN_PUBLISHABLE,
         };
     }
     let scanned = codes.len();
@@ -89,19 +115,34 @@ pub fn pattern_scan(db: &stocknote_db::Database, limit: usize) -> PatternScan {
         if rows.len() < 61 {
             continue;
         }
-        let bars: Vec<Bar> = rows
+        // 仓库是不复权的原始行情：除权日会把价格砍掉三成，看起来就是一个
+        // 「跌到 120 日新低」的完美底部。`usable_bars` 在除权断点处切段、
+        // 丢掉停牌行与退市整理期，只留与最新报价同口径的最后一段。
+        let raw: Vec<crate::RawBar> = rows
             .iter()
-            .map(|b| Bar {
-                d: b.date.clone(),
-                o: b.open,
-                h: b.high,
-                l: b.low,
-                c: b.close,
-                v: b.volume as f64,
+            .map(|b| {
+                (
+                    b.date.clone(),
+                    b.name.clone(),
+                    b.open,
+                    b.high,
+                    b.low,
+                    b.close,
+                    b.volume,
+                )
             })
             .collect();
+        // 120 根起：底部窗口就是 120 日，短于它算出来的「新低」不是新低。
+        let Some(bars) = crate::usable_bars(&raw, 120) else {
+            continue;
+        };
         let i = bars.len() - 1;
-        let name = rows[i].name.clone();
+        let last_date = bars[i].d.as_str();
+        let name = rows
+            .iter()
+            .find(|b| b.date == last_date)
+            .map(|b| b.name.clone())
+            .unwrap_or_default();
         if !crate::is_tradable_name(&name) {
             continue;
         }
@@ -147,6 +188,8 @@ pub fn pattern_scan(db: &stocknote_db::Database, limit: usize) -> PatternScan {
             }
         ),
         as_of,
+        verdict: PATTERN_VERDICT.into(),
+        publishable: PATTERN_PUBLISHABLE,
     }
 }
 

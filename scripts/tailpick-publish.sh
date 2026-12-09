@@ -66,6 +66,18 @@ rec = {
     "stage": stage,
     "message": message,
 }
+db = os.environ.get("WAREHOUSE_DB", "")
+if db:
+    try:
+        import sqlite3
+        c = sqlite3.connect(db)
+        last = c.execute("select coalesce(max(date),'') from daily_bars").fetchone()[0]
+        if last:
+            lag = (now.date() - datetime.date.fromisoformat(last)).days
+            # 周五收盘到周一开盘本来就隔 3 天，超过 4 天才算真落后。
+            rec["warehouse"] = {"last": last, "lag_days": lag, "stale": lag > 4}
+    except Exception:
+        pass
 if extra:
     try:
         sig = json.load(open(extra))
@@ -213,24 +225,31 @@ run_analysis() {
   tail -n 20 "$RUN_LOG" >&2
   return 1
 }
-# 0) 底部放量回踩要全市场「昨天」的日线，本地仓库里得有。补一次昨天的盘后包：
-#    一个请求、约 3 秒，缺了才跑。失败不阻塞主流程——没有仓库就没有这一块，
+# 0) 底部放量回踩要全市场日线，本地仓库得跟到大盘最后一根 K 线。
+#
+#    这里原先的守卫是「近 7 天有没有行」，结果只要窗口里有一行就永远跳过：
+#    仓库停在 2026-12-04，12-07 / 12-08 的盘后包明明就在服务器上，三天没人发现。
+#    「有没有数据」和「数据是不是最新的」是两个问题，守卫问错了那个。
+#
+#    改成从 max(date) 起无条件补。已经最新时只会多请求 1-2 个日期（404 直接跳过），
+#    约 3 秒；落后时一次补齐。失败仍然不阻塞主流程——没有仓库就没有这一块，
 #    而不是让整次发布失败。
+export WAREHOUSE_DB="$DB"
 if command -v cargo >/dev/null 2>&1; then
-  YDAY="$(date -d '7 days ago' +%F)"
-  if ! python3 - "$DB" "$YDAY" <<'HASBAR' ; then
+  LAST_BAR="$(python3 - "$DB" <<'LASTBAR'
 import sqlite3, sys
-db, yday = sys.argv[1], sys.argv[2]
 try:
-    c = sqlite3.connect(db)
-    n = c.execute("select count(*) from daily_bars where date >= ?", (yday,)).fetchone()[0]
-    sys.exit(0 if n > 0 else 1)
+    c = sqlite3.connect(sys.argv[1])
+    print(c.execute("select coalesce(max(date),'') from daily_bars").fetchone()[0] or "")
 except Exception:
-    sys.exit(1)
-HASBAR
-    cargo_run tdx-sync --db "$DB" --from="$YDAY" --to="$(date +%F)" \
-      || echo "NOTE: 日线仓库没更新上（底部放量回踩这块会是空的）"
-  fi
+    print("")
+LASTBAR
+)"
+  # 仓库是空的就从 10 天前起补，别一次拉半年。
+  SYNC_FROM="${LAST_BAR:-$(date -d '10 days ago' +%F)}"
+  echo "WAREHOUSE: last=$LAST_BAR sync_from=$SYNC_FROM"
+  cargo_run tdx-sync --db "$DB" --from="$SYNC_FROM" --to="$(date +%F)" 2>&1 | tail -n 3 \
+    || echo "NOTE: 日线仓库没更新上（底部放量回踩这块可能滞后）"
 fi
 
 run_analysis || { push_health "error" "analyze" "分析进程失败"; exit 1; }

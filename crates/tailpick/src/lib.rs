@@ -13,6 +13,7 @@ mod net;
 mod patterns;
 mod regime;
 mod tags;
+pub mod warehouse;
 
 pub use backtest::*;
 pub use blacklist::{BlackEntry, Blacklist};
@@ -22,6 +23,7 @@ pub use net::*;
 pub use patterns::*;
 pub use regime::*;
 pub use tags::*;
+pub use warehouse::{clean_segments, is_ex_rights_day, is_suspended_row, usable_bars, RawBar};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct IndexItem {
@@ -604,6 +606,15 @@ pub struct TailpickOutput {
     /// 形态扫描这一块的状态。空列表 + 空说明 = 「今天真没有」，两者必须能分开。
     #[serde(default)]
     pub pattern_note: String,
+    /// 形态的样本外结论。写在数据里，页面上才能说清「为什么有票却不发」。
+    #[serde(default)]
+    pub pattern_verdict: String,
+    /// 形态候选是否值得发出去。当前为 `false`：样本外已被否掉。
+    #[serde(default)]
+    pub pattern_publishable: bool,
+    /// 选股漏斗：哪一层挡掉了多少。页面据此解释「今天为什么只有这几只」。
+    #[serde(default)]
+    pub scan: Funnel,
     /// 这一批信号在 14:30 到底能不能买。空表示没有异议，不是「没检查」。
     #[serde(default)]
     pub warnings: Vec<String>,
@@ -709,6 +720,50 @@ pub struct PickScan {
     pub signal_hits: usize,
     /// 其中当日涨幅已到涨停板、按信号价买不进、被排除的数量。
     pub at_limit: usize,
+    /// 漏斗：每一层挡掉了多少。没有这组数字，「今天为什么只有 2 只」
+    /// 就只能靠猜——是板块没票、还是信号少、还是被风控拦光了。
+    pub funnel: Funnel,
+}
+
+/// 选股漏斗。各层是「被这一层挡掉的数量」，顺序即代码里的判定顺序。
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct Funnel {
+    /// 板块成分股总行数（含重复）。
+    #[serde(default)]
+    pub members: usize,
+    /// 板块/ST/退市过滤挡掉。
+    #[serde(default)]
+    pub untradable: usize,
+    /// 基本面排雷（硬档）挡掉。
+    #[serde(default)]
+    pub blacklisted: usize,
+    /// 没有可用 K 线（新股、停牌、除权后不足 61 根）。
+    #[serde(default)]
+    pub no_bars: usize,
+    /// 有 K 线但一个策略都没命中。
+    #[serde(default)]
+    pub no_signal: usize,
+    /// 命中策略但已涨停，买不进。
+    #[serde(default)]
+    pub at_limit: usize,
+    /// 进入排序的候选数（每板块取第一名之前的行数）。
+    #[serde(default)]
+    pub ranked: usize,
+    /// 同板块内排名靠后、只取一只而没进的。
+    #[serde(default)]
+    pub second_in_sector: usize,
+    /// 同板块/同行业去重挡掉。
+    #[serde(default)]
+    pub deduped: usize,
+    /// 超出每日只数上限。
+    #[serde(default)]
+    pub over_max: usize,
+    /// 总仓位上限挡掉。
+    #[serde(default)]
+    pub over_exposure: usize,
+    /// 单行业上限挡掉。
+    #[serde(default)]
+    pub over_industry: usize,
 }
 
 /// 选股扫描的输入。
@@ -750,20 +805,25 @@ pub fn scan_stocks(input: ScanInput<'_>) -> PickScan {
     let mut picks: Vec<Pick> = Vec::new();
     let mut signal_hits = 0usize;
     let mut at_limit = 0usize;
+    let mut funnel = Funnel::default();
     for sec in sectors {
         let Some(members) = sector_constituents.get(&sec.code) else {
             continue;
         };
         let mut rows: Vec<(stocknote_review::Row, String, f64)> = Vec::new();
         for (code, name) in members {
+            funnel.members += 1;
             if !is_tradable(code, name) {
+                funnel.untradable += 1;
                 continue;
             }
             // 基本面排雷：今晚的业绩爆雷、明天的解禁，K 线看不出来。
             if blacklist.get(code).is_some_and(|b| b.hard) {
+                funnel.blacklisted += 1;
                 continue;
             }
             let Some(bars) = klines.get(code) else {
+                funnel.no_bars += 1;
                 continue;
             };
             let st = stocknote_review::Stock {
@@ -778,6 +838,7 @@ pub fn scan_stocks(input: ScanInput<'_>) -> PickScan {
             // P0-1: a pick must hit at least one real strategy. Bonus-only
             // entries (e.g. score=6 from RSI<35) are not trade signals.
             if row.sig.is_empty() {
+                funnel.no_signal += 1;
                 continue;
             }
             // 已经涨停的票发出去没有意义：信号价就是涨停价，挂单排队也成交不了。
@@ -786,6 +847,7 @@ pub fn scan_stocks(input: ScanInput<'_>) -> PickScan {
             let chg_pct = entry_chg_pct(bars).unwrap_or(0.0);
             if is_at_limit_up(code, chg_pct) {
                 at_limit += 1;
+                funnel.at_limit += 1;
                 continue;
             }
             // 叠加短线因子：涨停基因、低吸位置、量比。
@@ -802,9 +864,11 @@ pub fn scan_stocks(input: ScanInput<'_>) -> PickScan {
             row.score = (row.score + bonus).min(100);
             rows.push((row, name.clone(), chg_pct));
         }
+        funnel.ranked += rows.len();
         rows.sort_by_key(|a| std::cmp::Reverse(a.0.score));
         // One name per sector: two picks from the same industry are one bet on
         // the industry, not two independent ideas.
+        let in_sector = rows.len();
         for (row, _name, chg_pct) in rows.into_iter().take(1) {
             let signals: Vec<String> = row.sig.iter().map(|s| s.to_string()).collect();
             // Compute strategy text before moving row's String fields into Pick.
@@ -817,6 +881,7 @@ pub fn scan_stocks(input: ScanInput<'_>) -> PickScan {
                 None => (None, String::new()),
             };
             let hold_days = hold_days_for(&signals);
+            funnel.second_in_sector += in_sector.saturating_sub(1);
             picks.push(Pick {
                 signal_id: None,
                 code: row.code,
@@ -845,19 +910,28 @@ pub fn scan_stocks(input: ScanInput<'_>) -> PickScan {
     // industry listed twice, so the second one must not sneak in.
     let mut seen = std::collections::HashSet::new();
     let mut seen_industry = std::collections::HashSet::new();
+    let before_dedup = picks.len();
     picks.retain(|p| seen.insert(p.code.clone()) && seen_industry.insert(industry_key(&p.sector)));
+    funnel.deduped = before_dedup - picks.len();
+    let before_max = picks.len();
     picks.truncate(max);
+    funnel.over_max = before_max - picks.len();
+    let before_exposure = picks.len();
     cap_exposure_with_open(
         &mut picks,
         ACCOUNT_EQUITY,
         MAX_TOTAL_EXPOSURE,
         open_notional,
     );
+    funnel.over_exposure = before_exposure - picks.len();
+    let before_industry = picks.len();
     cap_industry_with_open(&mut picks, MAX_PER_INDUSTRY, open_industries);
+    funnel.over_industry = before_industry - picks.len();
     PickScan {
         picks,
         signal_hits,
         at_limit,
+        funnel,
     }
 }
 
@@ -1860,6 +1934,9 @@ pub fn run_analysis_on(extra: Option<AnalysisExtras>, date: &str) -> TailpickOut
         // pure so the golden gate and the backtests can call it without a file.
         pattern_picks: Vec::new(),
         pattern_note: String::new(),
+        pattern_verdict: String::new(),
+        pattern_publishable: false,
+        scan: scan.funnel.clone(),
         warnings,
         history: extra
             .as_ref()
@@ -2775,6 +2852,12 @@ pub fn parse_raw_quotes(text: &str) -> Vec<RawQuote> {
 }
 
 /// 拉一批原始行情（腾讯，每批 50 个代码）。
+/// 腾讯行情的两个域名，格式完全一样，互为兜底。
+///
+/// 只有 `qt.gtimg.cn` 一条路的时候，它抽风一次，14:55 的复核就只能退回模型层
+/// 报价——报得出漂移，报不出「已经封板买不进」，而那正是复核最要紧的一条。
+pub const QUOTE_HOSTS: [&str; 2] = ["qt.gtimg.cn", "sqt.gtimg.cn"];
+
 pub fn fetch_raw_quotes(codes: &[String]) -> Vec<RawQuote> {
     let mut out: Vec<RawQuote> = Vec::new();
     for chunk in codes.chunks(50) {
@@ -2782,11 +2865,18 @@ pub fn fetch_raw_quotes(codes: &[String]) -> Vec<RawQuote> {
             .iter()
             .map(|c| stocknote_quote::format_stock_code(c))
             .collect();
-        let url = format!("https://qt.gtimg.cn/q={}", symbols.join(","));
-        let Ok(bytes) = http_get_bytes(&url) else {
-            continue;
-        };
-        out.extend(parse_raw_quotes(&stocknote_quote::decode_gbk(&bytes)));
+        for host in QUOTE_HOSTS {
+            let url = format!("https://{host}/q={}", symbols.join(","));
+            let Ok(bytes) = http_get_bytes(&url) else {
+                continue;
+            };
+            let got = parse_raw_quotes(&stocknote_quote::decode_gbk(&bytes));
+            if got.is_empty() {
+                continue;
+            }
+            out.extend(got);
+            break;
+        }
     }
     out
 }

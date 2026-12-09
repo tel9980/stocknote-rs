@@ -183,6 +183,18 @@ check('pattern block explains an empty scan instead of hiding it', /d\.pattern_n
 check('page draws the settled-trade curve', /id="tp-history"/.test(html) && /function renderHistory\(/.test(html));
 check('curve is built as SVG, not innerHTML', /createElementNS\('http:\/\/www\.w3\.org\/2000\/svg'/.test(html));
 check('curve is cleared on reset', /tp-history'\)\.style\.display='none'/.test(html));
+
+// 成交：只在浏览器里填，跨日仓位/行业上限读的数据库永远是 0，两道风控等于没装。
+check('fills are also pushed to the local DB', /\/api\/tailpick\/fills/.test(html) && /function tpPushFill\(/.test(html));
+check('fills are read back from the DB, not only localStorage', /function tpLoadFills\(/.test(html));
+check('local API base is configurable and defaults to loopback', /FILL_API_DEFAULT='http:\/\/127\.0\.0\.1:/.test(html));
+
+// 形态：样本外被否掉之后，页面上不能再摆一排候选票。
+check('disproven pattern shows its verdict instead of picks', /d\.pattern_publishable===false/.test(html) && /不发候选/.test(html));
+
+// 漏斗：少票要能解释，不然「今天怎么只有 2 只」只能靠猜。
+check('page explains the funnel instead of just showing fewer picks', /function renderFunnel\(/.test(html) && /id="tp-funnel"/.test(html));
+check('funnel names each filter layer', /板块\/ST\/退市/.test(html) && /超总仓位/.test(html) && /超行业上限/.test(html));
 console.log(failed ? `\n❌ page smoke FAILED (${failed})` : '\n✅ page smoke PASSED');
   process.exit(failed ? 1 : 0);
 })();

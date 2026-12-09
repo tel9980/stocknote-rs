@@ -59,6 +59,9 @@ impl WebApp {
             ("PUT", "/api/notes") => self.api_update_note(body),
             ("DELETE", "/api/notes") => self.api_delete_note(path, body),
             ("POST", "/api/review") => self.api_review(body),
+            ("GET", "/api/tailpick/fills") => self.api_tailpick_fills(),
+            ("POST", "/api/tailpick/fills") => self.api_tailpick_fill(body),
+            ("DELETE", "/api/tailpick/fills") => self.api_tailpick_fill_clear(body),
             ("GET", "/api/health") => (
                 200,
                 "application/json; charset=utf-8",
@@ -283,6 +286,101 @@ impl WebApp {
         )
     }
 
+    /// 尾盘成交录入：浏览器里填的买入/卖出价直接落库。
+    ///
+    /// 早前成交只存在 localStorage，要靠人手工导出 CSV 再跑
+    /// `tailpick-import-fills`；没人跑，于是 `tailpick_fills` 一直是空表，
+    /// 跨日仓位上限和跨日行业上限读到的都是 0——两道风控在生产里等于不存在。
+    /// 页面把成交 POST 回来，这两道闸门才真的在管钱。
+    fn api_tailpick_fill(&self, body: &[u8]) -> (u16, &'static str, Vec<u8>) {
+        let v: Value = match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(e) => return Self::bad(e),
+        };
+        let signal_id = v.get("signal_id").and_then(Value::as_i64).unwrap_or(0);
+        let side = v.get("side").and_then(Value::as_str).unwrap_or("");
+        let price = v.get("price").and_then(Value::as_f64).unwrap_or(0.0);
+        let shares = v.get("shares").and_then(Value::as_f64).unwrap_or(0.0);
+        let date = v
+            .get("date")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%d").to_string());
+        if signal_id <= 0 || (side != "buy" && side != "sell") || price <= 0.0 {
+            return Self::bad("signal_id, side(buy|sell), price are required");
+        }
+        let db = match self.db.lock() {
+            Ok(d) => d,
+            Err(e) => return Self::err(e),
+        };
+        // 编辑同一个格子是常态（先填错再改对）。买入改价要先把旧的那笔清掉，
+        // 否则一次编辑会变成两笔买入，仓位直接翻倍。
+        let cleared = if side == "buy" {
+            db.clear_tailpick_fills(signal_id).unwrap_or(0)
+        } else {
+            0
+        };
+        match db.add_tailpick_fill(signal_id, side, price, shares, &date) {
+            Ok(id) => (
+                200,
+                "application/json; charset=utf-8",
+                json!({"ok": true, "id": id, "cleared": cleared})
+                    .to_string()
+                    .into_bytes(),
+            ),
+            Err(e) => Self::bad(e),
+        }
+    }
+
+    fn api_tailpick_fills(&self) -> (u16, &'static str, Vec<u8>) {
+        let rows: Vec<stocknote_db::TailpickFill> = match self.db.lock() {
+            Ok(db) => match db.list_tailpick_fills() {
+                Ok(v) => v,
+                Err(e) => return Self::err(e),
+            },
+            Err(e) => return Self::err(e),
+        };
+        let arr: Vec<Value> = rows
+            .iter()
+            .map(|f| {
+                json!({
+                    "signal_id": f.signal_id,
+                    "side": f.side,
+                    "price": f.price,
+                    "shares": f.shares,
+                    "date": f.trade_date,
+                })
+            })
+            .collect();
+        (
+            200,
+            "application/json; charset=utf-8",
+            json!({"ok": true, "fills": arr}).to_string().into_bytes(),
+        )
+    }
+
+    fn api_tailpick_fill_clear(&self, body: &[u8]) -> (u16, &'static str, Vec<u8>) {
+        let v: Value = match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(e) => return Self::bad(e),
+        };
+        let signal_id = v.get("signal_id").and_then(Value::as_i64).unwrap_or(0);
+        if signal_id <= 0 {
+            return Self::bad("signal_id is required");
+        }
+        match self.db.lock() {
+            Ok(db) => match db.clear_tailpick_fills(signal_id) {
+                Ok(n) => (
+                    200,
+                    "application/json; charset=utf-8",
+                    json!({"ok": true, "cleared": n}).to_string().into_bytes(),
+                ),
+                Err(e) => Self::err(e),
+            },
+            Err(e) => Self::err(e),
+        }
+    }
+
     /// Run the blocking HTTP server on 127.0.0.1:port.
     pub fn serve(self, port: u16) -> std::io::Result<()> {
         let listener = TcpListener::bind(("127.0.0.1", port))?;
@@ -407,14 +505,18 @@ fn respond(
 ) -> std::io::Result<()> {
     let reason = match status {
         200 => "OK",
+        204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
         404 => "Not Found",
         500 => "Internal Server Error",
         _ => "OK",
     };
+    // CORS：页面部署在 Cloudflare（fp.1211.cc.cd），本地服务在 127.0.0.1，
+    // 成交录入要从远端页面 POST 回来，所以每个响应都得带上这三个头。
+    // 服务本身只监听 127.0.0.1，放开来源不会把它变成对公网开放的服务。
     let header = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET,POST,PUT,DELETE,OPTIONS\r\nAccess-Control-Allow-Headers: content-type,x-stocknote-token\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(header.as_bytes())?;
@@ -424,6 +526,10 @@ fn respond(
 
 fn handle_stream(mut stream: TcpStream, app: &Arc<WebApp>) -> std::io::Result<()> {
     let req = read_request(&mut stream)?;
+    // Preflight 不带自定义头，所以必须在鉴权之前放行，否则浏览器的预检会被 401。
+    if req.method == "OPTIONS" {
+        return respond(&mut stream, 204, "text/plain; charset=utf-8", b"");
+    }
     // Optional localhost token: protects /api/* from other local processes.
     if let Some(token) = &app.token {
         if req.path.starts_with("/api/") && req.headers.get("x-stocknote-token") != Some(token) {
@@ -525,6 +631,76 @@ mod tests {
         let (status, v) = req(&a, "GET", "/api/notes", b"");
         assert_eq!(status, 200);
         assert!(v["notes"].is_array());
+    }
+
+    #[test]
+    fn fills_round_trip_through_the_api_and_editing_a_buy_does_not_double_it() {
+        let a = app();
+        let id = {
+            let db = a.db.lock().unwrap();
+            db.upsert_tailpick_signal(
+                "2026-12-08",
+                "603893",
+                "瑞芯微",
+                "电子信息",
+                243.06,
+                71,
+                "s1",
+                "",
+                "",
+                true,
+                230.0,
+                100,
+            )
+            .unwrap()
+        };
+        let body = format!(
+            r#"{{"signal_id":{id},"side":"buy","price":243.06,"shares":100,"date":"2026-12-08"}}"#
+        );
+        let (status, v) = req(&a, "POST", "/api/tailpick/fills", body.as_bytes());
+        assert_eq!(status, 200, "{v}");
+        assert_eq!(v["ok"], true);
+
+        // Same cell edited again: the old buy is replaced, not added to.
+        let body2 = format!(
+            r#"{{"signal_id":{id},"side":"buy","price":240.0,"shares":100,"date":"2026-12-08"}}"#
+        );
+        let (status, _) = req(&a, "POST", "/api/tailpick/fills", body2.as_bytes());
+        assert_eq!(status, 200);
+        let (_, v) = req(&a, "GET", "/api/tailpick/fills", b"");
+        let fills = v["fills"].as_array().unwrap();
+        assert_eq!(fills.len(), 1, "{fills:?}");
+        assert_eq!(fills[0]["price"], 240.0);
+
+        // The cap that reads the DB now sees money at risk.
+        let notional = a.db.lock().unwrap().tailpick_open_notional().unwrap();
+        assert!((notional - 24_000.0).abs() < 1e-6, "{notional}");
+
+        let sell = format!(
+            r#"{{"signal_id":{id},"side":"sell","price":250.0,"shares":100,"date":"2026-12-09"}}"#
+        );
+        let (status, _) = req(&a, "POST", "/api/tailpick/fills", sell.as_bytes());
+        assert_eq!(status, 200);
+        let notional = a.db.lock().unwrap().tailpick_open_notional().unwrap();
+        assert_eq!(notional, 0.0);
+
+        let (status, _) = req(
+            &a,
+            "DELETE",
+            "/api/tailpick/fills",
+            format!(r#"{{"signal_id":{id}}}"#).as_bytes(),
+        );
+        assert_eq!(status, 200);
+        let (_, v) = req(&a, "GET", "/api/tailpick/fills", b"");
+        assert!(v["fills"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_fill_without_a_signal_is_rejected() {
+        let a = app();
+        let body = br#"{"signal_id":999,"side":"buy","price":10.0,"shares":100}"#;
+        let (status, v) = req(&a, "POST", "/api/tailpick/fills", body);
+        assert_eq!(status, 400, "{v}");
     }
 
     #[test]

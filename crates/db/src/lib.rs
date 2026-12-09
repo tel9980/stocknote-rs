@@ -67,6 +67,16 @@ pub struct TailpickSettle {
 pub const SETTLE_RULE_HOLD: &str = "hold";
 pub const SETTLE_RULE_NEXT_DAY: &str = "next_day";
 
+/// 一笔成交：买或卖，挂在某条信号上。
+#[derive(Clone, Debug)]
+pub struct TailpickFill {
+    pub signal_id: i64,
+    pub side: String,
+    pub price: f64,
+    pub shares: f64,
+    pub trade_date: String,
+}
+
 pub type TailpickSignal = (
     i64,
     String,
@@ -927,6 +937,27 @@ impl Database {
                 r.get::<_, f64>(2)?,
                 r.get::<_, String>(3)?,
             ))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    /// tailpick: every recorded fill, oldest first.
+    ///
+    /// The browser is the only place fills get typed in, so this is what lets
+    /// the page reload them after a cache wipe instead of trusting localStorage.
+    pub fn list_tailpick_fills(&self) -> Result<Vec<TailpickFill>> {
+        let mut st = self.conn.prepare(
+            "SELECT signal_id,side,price,shares,trade_date FROM tailpick_fills ORDER BY signal_id, id",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok(TailpickFill {
+                signal_id: r.get(0)?,
+                side: r.get(1)?,
+                price: r.get(2)?,
+                shares: r.get(3)?,
+                trade_date: r.get(4)?,
+            })
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(Into::into)
