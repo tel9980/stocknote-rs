@@ -25,6 +25,17 @@ fi
 mkdir -p "$(dirname "$OUT")"
 "$BIN" pattern-gate --db "$DB" --universe="$UNIVERSE" --out "$OUT"
 rc=$?
+# 第二个独立窗口：2026H1 的样本外还是同一年，2025H2 才是另一段行情。
+# 两个窗口都过才算过——只在一个窗口活着的信号，正是这个闸门要挡的东西。
+if [ "$(python3 -c "
+import sqlite3,sys
+c=sqlite3.connect('$DB')
+print(1 if c.execute(\"select count(*) from daily_bars where date<'2025-07-01'\").fetchone()[0]>20000 else 0)
+")" = "1" ]; then
+  "$BIN" pattern-gate --db "$DB" --universe="$UNIVERSE" \
+    --oos-from=2025-07-01 --oos-to=2025-12-31 --out="${OUT%.json}-2025h2.json"
+  [ $? -eq 0 ] || rc=1
+fi
 if [ $rc -eq 0 ]; then
   echo "pattern-gate: PASS — 形态可以发布"
 else
