@@ -58,7 +58,7 @@ ensure_clone() {
 # 有一百多 KB，面板每次刷新都要先下载一遍完整信号表才能读到一行状态。
 health_json() { # status stage message
   python3 - "$1" "$2" "$3" "${4:-}" <<'HEALTH'
-import json, sys, datetime
+import json, sys, datetime, os
 status, stage, message, extra = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 now = datetime.datetime.now().astimezone()
 rec = {
@@ -201,8 +201,15 @@ if [ -f "$DB" ]; then
   fi
   # 老版本每天存一份整库（187MB/份）。新方案上线后它们只该留最近一份，
   # 否则和 lite 并存会把磁盘慢慢吃掉。
-  ls -1t "$BK_DIR"/tailpick-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9].db 2>/dev/null \
-    | tail -n +2 | while read -r old; do rm -f "$old"; done
+  # 注意：`ls ... | tail -n +2 | while read` 在 set -euo pipefail 下，glob 无匹配
+  # 时 ls 失败(2) 会让整条管道失败 → 脚本在真正分析之前就 exit 2（12-09 上午
+  # 就栽在这）。用 glob 数组 + ${var:-} 把「没有老文件」变成正常的 no-op。
+  shopt -s nullglob
+  old_full=("$BK_DIR"/tailpick-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9].db)
+  shopt -u nullglob
+  if [ "${#old_full[@]}" -gt 1 ]; then
+    printf '%s\n' "${old_full[@]}" | sort -r | tail -n +2 | while IFS= read -r old; do rm -f "$old"; done
+  fi
   if [ "$(date +%u)" = "7" ]; then
     if cargo_run backup --db "$DB" --out "$BK_DIR/full-$(date +%Y%m%d).db" >/dev/null 2>&1; then
       ls -1t "$BK_DIR"/full-*.db 2>/dev/null | tail -n +5 | while read -r old; do rm -f "$old"; done
