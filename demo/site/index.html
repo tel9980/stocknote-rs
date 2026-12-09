@@ -492,7 +492,7 @@ function renderPicks(picks){
     const tr=document.createElement('tr');
     const push=(el)=>{ if(typeof el==='string') el=tpCell(el); tr.appendChild(el); };
     push(p.signal_id!=null?'#'+p.signal_id:'-');
-    push(tpVal(p.code)); push(tpVal(p.name)); push(tpVal(p.sector));
+    push(tpVal(p.code)); push(tpVal(p.name)); push(tpVal(p.sector||'全市场'));
     const pxEl=tpCell(tpNum(p.signal_price));
     const chg=Number(p.chg_pct);
     if(chg>=7){ pxEl.textContent=tpNum(p.signal_price)+' (+'+chg.toFixed(1)+'%)'; pxEl.style.color='#c62828'; pxEl.title='当日已涨 '+chg.toFixed(1)+'%，14:30 买入即追高'; }

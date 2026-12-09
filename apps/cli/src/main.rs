@@ -191,6 +191,42 @@ fn warehouse_bars(
         .collect()
 }
 
+/// 同 `warehouse_bars`，但按窗口挑价格一致的那一段（回测跨除权日要用）。
+fn warehouse_bars_span(
+    db: &Database,
+    codes: &[String],
+    from: &str,
+    to: &str,
+) -> std::collections::HashMap<String, Vec<stocknote_review::Bar>> {
+    codes
+        .iter()
+        .filter_map(|code| {
+            let rows = db.daily_bars_for(code, "", "").ok()?;
+            if rows.len() < 61 {
+                return None;
+            }
+            let raw: Vec<stocknote_tailpick::RawBar> = rows
+                .iter()
+                .map(|b| {
+                    (
+                        b.date.clone(),
+                        b.name.clone(),
+                        b.open,
+                        b.high,
+                        b.low,
+                        b.close,
+                        b.volume,
+                    )
+                })
+                .collect();
+            Some((
+                code.clone(),
+                stocknote_tailpick::usable_bars_span(&raw, from, to, 61)?,
+            ))
+        })
+        .collect()
+}
+
 /// Split one CSV line, honouring double-quoted fields and "" escapes.
 fn split_csv_line(line: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -451,6 +487,11 @@ fn run_with_args(args: Vec<String>) -> R {
                 .nth(1)
                 .map(PathBuf::from);
             let force = tail.iter().any(|a| a == "--force");
+            // 有本地日线仓库就顺带把候选池扩到全市场（粗筛不花请求）。
+            // 显式设过的环境变量优先，方便对照「扩池前后」的差别。
+            if std::env::var("STOCKNOTE_WAREHOUSE").is_err() {
+                std::env::set_var("STOCKNOTE_WAREHOUSE", path.to_string_lossy().to_string());
+            }
             let run_date = tail
                 .iter()
                 .find_map(|a| a.strip_prefix("--date="))
@@ -1030,6 +1071,82 @@ fn run_with_args(args: Vec<String>) -> R {
                     }
                     println!("    {}", stocknote_tailpick::split_verdict(&parts));
                 }
+            }
+        }
+        "pattern-gate" => {
+            // 三关合一：同窗口分半、真样本外、参数网格。任一关不过就 exit 1，
+            // 让「这个信号能不能发」变成一个可执行的判断，而不是我的记忆。
+            let db = Database::open(&path)?;
+            db.ensure_schema()?;
+            let mut codes = db.daily_bar_codes(120)?;
+            let want = flag_value(&rest, "--universe")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(2000);
+            if codes.len() > want {
+                let step = codes.len() / want;
+                codes = codes.into_iter().step_by(step.max(1)).collect();
+            }
+            let split_from =
+                flag_value(&rest, "--from").unwrap_or_else(|| "2026-06-01".to_string());
+            let split_to = flag_value(&rest, "--to").unwrap_or_else(|| "2026-12-04".to_string());
+            let oos_from =
+                flag_value(&rest, "--oos-from").unwrap_or_else(|| "2026-01-01".to_string());
+            let oos_to = flag_value(&rest, "--oos-to").unwrap_or_else(|| "2026-05-31".to_string());
+            let holds: Vec<usize> = flag_value(&rest, "--hold")
+                .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+                .unwrap_or_else(|| vec![10, 20]);
+            // 跨除权日的历史窗口必须按段挑，不能只取最后一段——除权多发生在
+            // 6~7 月，只留最后一段等于把 1~5 月的样本外整个丢掉。
+            let bars_map = warehouse_bars_span(&db, &codes, &oos_from, &split_to);
+            let bars_of =
+                |code: &str| -> Option<Vec<stocknote_review::Bar>> { bars_map.get(code).cloned() };
+            println!(
+                "PATTERN-GATE codes={} split={}..{} oos={}..{} holds={:?}",
+                codes.len(),
+                split_from,
+                split_to,
+                oos_from,
+                oos_to,
+                holds
+            );
+            let gate = stocknote_tailpick::pattern_gate(
+                &codes,
+                &bars_of,
+                &split_from,
+                &split_to,
+                &oos_from,
+                &oos_to,
+                &holds,
+            );
+            for c in &gate.checks {
+                println!(
+                    "  {} {} — {}",
+                    if c.passed { "PASS" } else { "FAIL" },
+                    c.name,
+                    c.detail
+                );
+            }
+            println!(
+                "PATTERN-GATE: {} ({})",
+                if gate.passed { "PASS" } else { "FAIL" },
+                gate.verdict
+            );
+            if let Some(out) = flag_value(&rest, "--out") {
+                let body = serde_json::json!({
+                    "generated": chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%:z").to_string(),
+                    "codes": codes.len(),
+                    "split": [split_from, split_to],
+                    "oos": [oos_from, oos_to],
+                    "holds": holds,
+                    "passed": gate.passed,
+                    "verdict": gate.verdict,
+                    "checks": gate.checks,
+                });
+                std::fs::write(&out, serde_json::to_string_pretty(&body)?)?;
+                println!("wrote {out}");
+            }
+            if !gate.passed {
+                std::process::exit(1);
             }
         }
         "tailpick-pattern" => {

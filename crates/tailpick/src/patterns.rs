@@ -6,6 +6,7 @@
 //! Patterns live here instead and plug into the same backtest machinery, so a
 //! candidate is measured exactly as strictly as s1–s4 were.
 
+use crate::Pattern;
 use stocknote_review::Bar;
 
 /// The measured holding period for 底部放量回踩, in sessions.
@@ -500,5 +501,267 @@ mod tests {
         // entry = 6.0 * (1 + slippage), exit = 8.0 at the 20th bar.
         // entry 6.0×(1+滑点), exit 8.0 at the 20th bar, minus the usual fees.
         assert!((30.0..35.0).contains(&avg), "avg={avg}");
+    }
+}
+
+// ── 样本外闸门 ──────────────────────────────────────────────────────────
+//
+// `PATTERN_PUBLISHABLE` 是手写的常量，靠我记得「上次测完是不是该改」。这就是
+// 为什么这个形态差点被当成真的发出去：改参数那天没人拦，改完也没人复检。
+// 闸门把三件事变成一条命令：同窗口分半、真样本外、参数网格。三关全过才算
+// 可发布，任何一关不过就 exit 1。
+
+/// 一条闸门检查的结果。
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct GateCheck {
+    pub name: String,
+    pub passed: bool,
+    pub detail: String,
+}
+
+/// 闸门整体结论。
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct PatternGate {
+    pub passed: bool,
+    pub verdict: String,
+    pub checks: Vec<GateCheck>,
+}
+
+/// `YYYY-MM-DD` 加 N 个自然日，解析失败就原样返回。
+fn add_days(date: &str, days: i64) -> String {
+    match chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d") {
+        Ok(d) => (d + chrono::TimeDelta::try_days(days).unwrap_or_default())
+            .format("%Y-%m-%d")
+            .to_string(),
+        Err(_) => date.to_string(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn edge_of<F>(
+    codes: &[String],
+    bars_of: &F,
+    pattern: &Pattern<'_>,
+    from: &str,
+    to: &str,
+    hold: usize,
+    sig_from: &str,
+    sig_to: &str,
+) -> Option<(f64, usize)>
+where
+    F: Fn(&str) -> Option<Vec<Bar>>,
+{
+    let rows = crate::run_pattern_horizons_window(
+        codes,
+        from,
+        to,
+        &[hold],
+        bars_of,
+        pattern,
+        sig_from,
+        sig_to,
+    );
+    rows.iter()
+        .find(|r| r.hold_days == hold)
+        .map(|r| (r.edge_vs_baseline, r.trades))
+}
+
+/// 跑三关。`split_*` 是发现窗口（用来做分半），`oos_*` 是没参与过定义的样本。
+pub fn pattern_gate<F>(
+    codes: &[String],
+    bars_of: &F,
+    split_from: &str,
+    split_to: &str,
+    oos_from: &str,
+    oos_to: &str,
+    holds: &[usize],
+) -> PatternGate
+where
+    F: Fn(&str) -> Option<Vec<Bar>>,
+{
+    let mut checks: Vec<GateCheck> = Vec::new();
+    let base = BottomPullback::default();
+    let label = "s5 底部放量回踩";
+
+    // 1) 同窗口分半：两半都得为正。只在一半为正的东西，换一段行情就消失。
+    for &hold in holds {
+        let mid = crate::midpoint_of(split_from, split_to);
+        let (first, second) = match &mid {
+            Some(m) => {
+                let mk = |from: &str, to: &str| {
+                    let fires =
+                        |bars: &[Bar], i: usize| -> bool { bottom_volume_pullback(bars, i, &base) };
+                    let pat = Pattern {
+                        label,
+                        lag: 1,
+                        fires: &fires,
+                    };
+                    edge_of(codes, bars_of, &pat, from, to, hold, from, to)
+                };
+                (mk(split_from, m), mk(m, split_to))
+            }
+            None => (None, None),
+        };
+        let passed = matches!((first, second), (Some((a, n1)), Some((b, n2))) if a > 0.0 && b > 0.0 && n1 >= 30 && n2 >= 30);
+        let detail = match (first, second) {
+            (Some((a, n1)), Some((b, n2))) => {
+                format!("前半 {a:+.3}pp({n1} 笔) / 后半 {b:+.3}pp({n2} 笔)")
+            }
+            _ => "样本不足".to_string(),
+        };
+        checks.push(GateCheck {
+            name: format!("分半（持有 {hold} 日）"),
+            passed,
+            detail,
+        });
+    }
+
+    // 2) 真样本外：信号日卡在 oos 窗口，出场可以跑到窗口之后。
+    for &hold in holds {
+        let fires = |bars: &[Bar], i: usize| -> bool { bottom_volume_pullback(bars, i, &base) };
+        let pat = Pattern {
+            label,
+            lag: 1,
+            fires: &fires,
+        };
+        // 出场窗口要往后放：信号日卡在 oos 窗口，但出场可以发生在窗口之后，
+        // 否则 5 月最后几天的信号永远等不到 20 个交易日的出场，样本被系统性
+        // 削掉一段。
+        let exit_to = add_days(oos_to, 60);
+        let got = edge_of(
+            codes, bars_of, &pat, oos_from, &exit_to, hold, oos_from, oos_to,
+        );
+        let passed = matches!(got, Some((e, n)) if e > 0.0 && n >= 30);
+        let detail = match got {
+            Some((e, n)) => format!("相对基线 {e:+.3}pp（{n} 笔）"),
+            None => "样本不足".to_string(),
+        };
+        checks.push(GateCheck {
+            name: format!("样本外（持有 {hold} 日）"),
+            passed,
+            detail,
+        });
+    }
+
+    // 3) 参数网格：样本外全为正。调参数才活过来的东西不是信号。
+    let grid_hold = *holds.iter().max().unwrap_or(&20);
+    let mut worst = f64::INFINITY;
+    let mut total = 0usize;
+    let mut all_pass = true;
+    for near in [1.05_f64, 1.10, 1.15] {
+        for mult in [1.5_f64, 2.0, 2.5] {
+            let cfg = BottomPullback {
+                near_low: near,
+                surge_mult: mult,
+                ..BottomPullback::default()
+            };
+            let fires = |bars: &[Bar], i: usize| -> bool { bottom_volume_pullback(bars, i, &cfg) };
+            let pat = Pattern {
+                label,
+                lag: 1,
+                fires: &fires,
+            };
+            let got = edge_of(
+                codes,
+                bars_of,
+                &pat,
+                oos_from,
+                &add_days(oos_to, 60),
+                grid_hold,
+                oos_from,
+                oos_to,
+            );
+            match got {
+                Some((e, n)) if n >= 20 => {
+                    total += 1;
+                    worst = worst.min(e);
+                    if e <= 0.0 {
+                        all_pass = false;
+                    }
+                }
+                _ => {
+                    total += 1;
+                    all_pass = false;
+                }
+            }
+        }
+    }
+    checks.push(GateCheck {
+        name: format!("参数网格（样本外，持有 {grid_hold} 日）"),
+        passed: all_pass && total == 9,
+        detail: if worst.is_finite() {
+            format!("{total} 组，最差 {worst:+.3}pp")
+        } else {
+            "全部样本不足".to_string()
+        },
+    });
+
+    let passed = checks.iter().all(|c| c.passed);
+    let verdict = if passed {
+        "三关全过：可以发布".to_string()
+    } else {
+        let bad: Vec<&str> = checks
+            .iter()
+            .filter(|c| !c.passed)
+            .map(|c| c.name.as_str())
+            .collect();
+        format!("未通过：{}", bad.join("、"))
+    };
+    PatternGate {
+        passed,
+        verdict,
+        checks,
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+
+    #[test]
+    fn gate_fails_closed_when_there_is_no_data() {
+        // 没有数据时闸门必须判「不过」，不能因为「没检查出问题」就放行。
+        let empty: Vec<String> = Vec::new();
+        let bars_of = |_: &str| -> Option<Vec<Bar>> { None };
+        let gate = pattern_gate(
+            &empty,
+            &bars_of,
+            "2026-06-01",
+            "2026-12-04",
+            "2026-01-01",
+            "2026-05-31",
+            &[10, 20],
+        );
+        assert!(!gate.passed);
+        assert_eq!(gate.checks.len(), 5);
+        assert!(gate.checks.iter().all(|c| !c.passed));
+        assert!(gate.verdict.starts_with("未通过"));
+    }
+
+    #[test]
+    fn gate_names_every_check_it_ran() {
+        let empty: Vec<String> = Vec::new();
+        let bars_of = |_: &str| -> Option<Vec<Bar>> { None };
+        let gate = pattern_gate(
+            &empty,
+            &bars_of,
+            "2026-06-01",
+            "2026-12-04",
+            "2026-01-01",
+            "2026-05-31",
+            &[10, 20],
+        );
+        let names: Vec<&str> = gate.checks.iter().map(|c| c.name.as_str()).collect();
+        assert!(names.iter().any(|n| n.contains("分半（持有 10 日）")));
+        assert!(names.iter().any(|n| n.contains("分半（持有 20 日）")));
+        assert!(names.iter().any(|n| n.contains("样本外（持有 20 日）")));
+        assert!(names.iter().any(|n| n.contains("参数网格")));
+    }
+
+    #[test]
+    fn add_days_moves_the_window_and_tolerates_garbage() {
+        assert_eq!(add_days("2026-05-31", 60), "2026-07-30");
+        assert_eq!(add_days("2026-01-01", 1), "2026-01-02");
+        assert_eq!(add_days("not-a-date", 5), "not-a-date");
     }
 }

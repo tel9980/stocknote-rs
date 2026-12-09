@@ -299,6 +299,31 @@ else
   echo "HEAT: run failed, publishing without it"
 fi
 
+# 形态闸门的结论来自一次真实回测，不是手写常量。文件在、且不超过 30 天，
+# 就以它为准覆盖 pattern_publishable —— 页面写「不可发布」的依据必须是跑出来
+# 的结果，不是我记得上次测完是什么。
+python3 - <<'PATTERNMERGE'
+import json, os, datetime
+src = 'data/pattern-gate.json'
+try:
+    g = json.load(open(src))
+    d = json.load(open('/tmp/tailpick.json'))
+except Exception as e:
+    print('PATTERN-GATE: skipped (%s)' % e); raise SystemExit(0)
+gen = (g.get('generated') or '')[:10]
+try:
+    age = (datetime.date.today() - datetime.date.fromisoformat(gen)).days
+except Exception:
+    age = 999
+if age > 30:
+    print('PATTERN-GATE: stale (%s, %d days) — keeping built-in verdict' % (gen, age))
+    raise SystemExit(0)
+d['pattern_publishable'] = bool(g.get('passed'))
+d['pattern_verdict'] = ('闸门通过：%s' % g.get('verdict')) if g.get('passed') else ('闸门未通过：%s' % g.get('verdict'))
+json.dump(d, open('/tmp/tailpick.json','w'), ensure_ascii=False, indent=2)
+print('PATTERN-GATE: %s (%s)' % ('PASS' if g.get('passed') else 'FAIL', gen))
+PATTERNMERGE
+
 # P0-3: freshness gate. A rate-limited run still produces *valid* JSON with
 # zero sectors, zero picks and stale=true; publishing that would wipe a good
 # signal set and show an empty board. Refuse and keep the last good version.

@@ -23,7 +23,9 @@ pub use net::*;
 pub use patterns::*;
 pub use regime::*;
 pub use tags::*;
-pub use warehouse::{clean_segments, is_ex_rights_day, is_suspended_row, usable_bars, RawBar};
+pub use warehouse::{
+    clean_segments, is_ex_rights_day, is_suspended_row, usable_bars, usable_bars_span, RawBar,
+};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct IndexItem {
@@ -779,6 +781,55 @@ pub struct ScanInput<'a> {
     pub open_notional: f64,
     pub blacklist: &'a Blacklist,
     pub open_industries: &'a [(String, i64)],
+    /// 没有行业归属的额外候选（全市场池）。空切片表示只扫板块成分股。
+    pub universe: &'a [(String, String)],
+}
+
+/// 用日线跑一次策略评分。命中至少一个策略才返回，否则 `None`。
+///
+/// 板块路径和全市场路径必须走同一段代码——两条路各写一遍，迟早在其中一条
+/// 上漏掉涨停检查或加分项，然后「板块里选出来的票」和「全市场选出来的票」
+/// 就不是一个标准。
+fn score_bars(
+    code: &str,
+    name: &str,
+    bars: &[stocknote_review::Bar],
+    cfg: &stocknote_review::Config,
+) -> Option<(stocknote_review::Row, f64)> {
+    let st = stocknote_review::Stock {
+        code: code.to_string(),
+        name: name.to_string(),
+        market: String::new(),
+        bars: bars.to_vec(),
+    };
+    let row = stocknote_review::analyze(&st, cfg)?;
+    // P0-1: a pick must hit at least one real strategy. Bonus-only entries
+    // (e.g. score=6 from RSI<35) are not trade signals.
+    if row.sig.is_empty() {
+        return None;
+    }
+    let chg = entry_chg_pct(bars).unwrap_or(0.0);
+    Some((row, chg))
+}
+
+/// 全市场粗筛的最小成交额（元）与最低价。
+pub const UNIVERSE_MIN_AMOUNT: f64 = 5.0e7;
+pub const UNIVERSE_MIN_PRICE: f64 = 2.0;
+pub const UNIVERSE_LIMIT: usize = 400;
+
+/// 从本地日线仓库取全市场候选（按成交额降序）。
+///
+/// 返回空表示没有仓库或仓库为空——调用方照旧走板块路径，不会因为少一个
+/// 数据库文件就整天不发信号。
+pub fn warehouse_universe(path: &std::path::Path, limit: usize) -> Vec<(String, String)> {
+    let Ok(db) = stocknote_db::Database::open(path) else {
+        return Vec::new();
+    };
+    db.liquid_candidates(UNIVERSE_MIN_AMOUNT, UNIVERSE_MIN_PRICE, limit)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(c, n)| is_tradable(c, n))
+        .collect()
 }
 
 pub fn scan_stocks(input: ScanInput<'_>) -> PickScan {
@@ -791,6 +842,7 @@ pub fn scan_stocks(input: ScanInput<'_>) -> PickScan {
         open_notional,
         blacklist,
         open_industries,
+        universe,
     } = input;
     let cfg = stocknote_review::Config {
         s1: true,
@@ -826,25 +878,13 @@ pub fn scan_stocks(input: ScanInput<'_>) -> PickScan {
                 funnel.no_bars += 1;
                 continue;
             };
-            let st = stocknote_review::Stock {
-                code: code.clone(),
-                name: name.clone(),
-                market: String::new(),
-                bars: bars.clone(),
-            };
-            let Some(mut row) = stocknote_review::analyze(&st, &cfg) else {
-                continue;
-            };
-            // P0-1: a pick must hit at least one real strategy. Bonus-only
-            // entries (e.g. score=6 from RSI<35) are not trade signals.
-            if row.sig.is_empty() {
+            let Some((mut row, chg_pct)) = score_bars(code, name, bars, &cfg) else {
                 funnel.no_signal += 1;
                 continue;
-            }
+            };
             // 已经涨停的票发出去没有意义：信号价就是涨停价，挂单排队也成交不了。
             // 与回测同一判据（entry_chg >= price_limit_pct - 0.2）。
             signal_hits += 1;
-            let chg_pct = entry_chg_pct(bars).unwrap_or(0.0);
             if is_at_limit_up(code, chg_pct) {
                 at_limit += 1;
                 funnel.at_limit += 1;
@@ -905,13 +945,86 @@ pub fn scan_stocks(input: ScanInput<'_>) -> PickScan {
             });
         }
     }
+    // 全市场池：没有行业标签的额外候选。板块路径只覆盖 3 个板块约 54 行，
+    // 这是「今天怎么只有 3 只」的第一原因——先把它补上，再谈筛得严不严。
+    for (code, name) in universe {
+        funnel.members += 1;
+        if !is_tradable(code, name) {
+            funnel.untradable += 1;
+            continue;
+        }
+        if blacklist.get(code).is_some_and(|b| b.hard) {
+            funnel.blacklisted += 1;
+            continue;
+        }
+        let Some(bars) = klines.get(code) else {
+            funnel.no_bars += 1;
+            continue;
+        };
+        let Some((mut row, chg_pct)) = score_bars(code, name, bars, &cfg) else {
+            funnel.no_signal += 1;
+            continue;
+        };
+        signal_hits += 1;
+        if is_at_limit_up(code, chg_pct) {
+            at_limit += 1;
+            funnel.at_limit += 1;
+            continue;
+        }
+        let mut bonus = 0i64;
+        if limitup_codes.contains(code) {
+            bonus += 10;
+        }
+        if row.rsi.is_some_and(|r| r < 35.0) {
+            bonus += 5;
+        }
+        if row.v_ratio > 1.2 {
+            bonus += 3;
+        }
+        row.score = (row.score + bonus).min(100);
+        funnel.ranked += 1;
+        let signals: Vec<String> = row.sig.iter().map(|s| s.to_string()).collect();
+        let buy_conditions = trade_conditions(&row, &cfg, true);
+        let falsify = trade_conditions(&row, &cfg, false);
+        let (stop_loss, suggested_shares) = stop_and_size(row.close, row.atr_pct);
+        let last_bar = bars.last();
+        let (open_price, bar_date) = match last_bar {
+            Some(b) => (Some(b.o), b.d.clone()),
+            None => (None, String::new()),
+        };
+        let hold_days = hold_days_for(&signals);
+        picks.push(Pick {
+            signal_id: None,
+            code: row.code,
+            name: row.name,
+            sector: String::new(),
+            signal_price: row.close,
+            score: row.score,
+            signals,
+            buy_conditions,
+            falsify,
+            status: "signal".into(),
+            buy_price: None,
+            sell_price: None,
+            pnl_pct: None,
+            stop_loss,
+            suggested_shares,
+            open_price,
+            bar_date,
+            hold_days,
+            chg_pct,
+        });
+    }
     picks.sort_by_key(|a| std::cmp::Reverse(a.score));
     // Global dedup: by code, and by industry — 白酒Ⅱ and 白酒Ⅲ are the same
     // industry listed twice, so the second one must not sneak in.
     let mut seen = std::collections::HashSet::new();
     let mut seen_industry = std::collections::HashSet::new();
     let before_dedup = picks.len();
-    picks.retain(|p| seen.insert(p.code.clone()) && seen_industry.insert(industry_key(&p.sector)));
+    picks.retain(|p| {
+        let key = industry_key(&p.sector);
+        seen.insert(p.code.clone()) && (key.is_empty() || seen_industry.insert(key))
+    });
     funnel.deduped = before_dedup - picks.len();
     let before_max = picks.len();
     picks.truncate(max);
@@ -954,6 +1067,7 @@ pub fn pick_stocks(
         open_notional,
         blacklist,
         open_industries: &[],
+        universe: &[],
     })
     .picks
 }
@@ -1226,6 +1340,10 @@ pub fn cap_industry_with_open(
     }
     picks.retain(|p| {
         let key = industry_key(&p.sector);
+        // 全市场池里的票没有行业标签。空 key 若照常计数，全市场就只剩一只。
+        if key.is_empty() {
+            return true;
+        }
         let c = counts.entry(key).or_insert(0);
         if *c >= max_per_industry {
             return false;
@@ -1795,6 +1913,25 @@ pub fn run_analysis_on(extra: Option<AnalysisExtras>, date: &str) -> TailpickOut
         }
         constituents.insert(sec.code.clone(), cand);
     }
+    // 全市场池：仓库在本地就顺带把候选从 54 行扩到几百行。这一步不花请求，
+    // K 线仍然是下面那批 HTTP 拉取（只对候选拉，不是 5400 只）。
+    // 回填（--date）不扩池：流动性粗筛用的是仓库里最后一天，拿它去筛历史
+    // 日期会把「今天成交活跃」的票塞进三个月前的候选里。
+    let universe: Vec<(String, String)> = match std::env::var("STOCKNOTE_WAREHOUSE") {
+        Ok(p) if run_today && !p.trim().is_empty() => {
+            let limit = std::env::var("TAILPICK_UNIVERSE")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(UNIVERSE_LIMIT);
+            warehouse_universe(std::path::Path::new(p.trim()), limit)
+        }
+        _ => Vec::new(),
+    };
+    for (code, _) in &universe {
+        if !all_codes.contains(code) {
+            all_codes.push(code.clone());
+        }
+    }
     // P2-9: fetch K lines concurrently with a bounded (4) worker pool.
     // std::thread::scope keeps this zero-dependency; each worker writes into a
     // disjoint slot of a pre-sized Vec<Option<Bar>>.
@@ -1873,6 +2010,7 @@ pub fn run_analysis_on(extra: Option<AnalysisExtras>, date: &str) -> TailpickOut
         open_notional,
         blacklist: &bl,
         open_industries: &open_industries,
+        universe: &universe,
     });
     let mut picks = scan.picks.clone();
     let warnings = fill_warnings(&picks, scan.signal_hits, scan.at_limit);
@@ -1888,6 +2026,15 @@ pub fn run_analysis_on(extra: Option<AnalysisExtras>, date: &str) -> TailpickOut
                         blacklisted.push(e.clone());
                     }
                 }
+            }
+        }
+    }
+    // 全市场池里的排雷命中同样要报出来，否则「排雷 0 只」会在扩池之后
+    // 变成一句假话（板块里没有，不代表候选里没有）。
+    for (code, _) in &universe {
+        if let Some(e) = bl.get(code) {
+            if !blacklisted.iter().any(|x| &x.code == code) {
+                blacklisted.push(e.clone());
             }
         }
     }

@@ -942,6 +942,29 @@ impl Database {
             .map_err(Into::into)
     }
 
+    /// 全市场粗筛：最后一个交易日里成交额够大、价格不是仙股、没有停牌的行。
+    ///
+    /// 这是把「只看 3 个板块的 54 行」变成「看全市场」的第一步，而且不花一个
+    /// HTTP 请求——仓库里本来就有这些数。
+    pub fn liquid_candidates(
+        &self,
+        min_amount: f64,
+        min_price: f64,
+        limit: usize,
+    ) -> Result<Vec<(String, String)>> {
+        let mut st = self.conn.prepare(
+            "SELECT code, name FROM daily_bars
+             WHERE date = (SELECT MAX(date) FROM daily_bars)
+               AND amount >= ?1 AND close >= ?2 AND volume > 0
+             ORDER BY amount DESC LIMIT ?3",
+        )?;
+        let rows = st.query_map(params![min_amount, min_price, limit as i64], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
     /// tailpick: every recorded fill, oldest first.
     ///
     /// The browser is the only place fills get typed in, so this is what lets

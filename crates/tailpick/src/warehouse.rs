@@ -86,6 +86,27 @@ pub fn usable_bars(rows: &[RawBar], min_bars: usize) -> Option<Vec<Bar>> {
     Some(last)
 }
 
+/// 取「覆盖 [from, to] 最多」的那一段。
+///
+/// 回测跨除权日时，`usable_bars`（只取最后一段）会把 1~5 月整个丢掉——正是
+/// 除权多发生在 6~7 月。这里改成按窗口挑段：每段内部价格一致，跨窗口不混用，
+/// 代价是中间除过权的票只保留覆盖更久的那一侧，这一点在结论里必须写明。
+pub fn usable_bars_span(
+    rows: &[RawBar],
+    from: &str,
+    to: &str,
+    min_bars: usize,
+) -> Option<Vec<Bar>> {
+    let segs = clean_segments(rows);
+    segs.into_iter()
+        .filter(|s| s.len() >= min_bars)
+        .max_by_key(|s| {
+            s.iter()
+                .filter(|b| b.d.as_str() >= from && b.d.as_str() <= to)
+                .count()
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
