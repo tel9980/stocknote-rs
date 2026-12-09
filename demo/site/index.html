@@ -98,6 +98,7 @@
   </div>
 </div>
 <div id="tp-todo" style="display:none;margin:10px 0;padding:10px 12px;border-radius:6px;background:#12233a;border:1px solid #24456e;border-left:4px solid #4da3ff;color:#d7e6fb;font-size:14px;line-height:1.6"></div>
+<div id="tp-yesterday" style="display:none;margin:10px 0;padding:10px 12px;border-radius:6px;background:#2a2318;border:1px solid #6b5424;border-left:4px solid #e0a33e;color:#f0dcb4;font-size:14px;line-height:1.6"></div>
 <div id="tp-gate" class="gate" style="display:none"></div>
 <div id="tp-empty" class="empty">暂无信号</div>
 <div id="tp-data" style="display:none">
@@ -543,6 +544,39 @@ function renderPicks(picks){
 }
 // The table answers "what did the engine pick"; this answers "what do I do
 // in the next forty minutes", which is the only question that costs money.
+// 昨天发出去的信号，今天早上还看得见。
+//
+// 之前只要文件不是「今天 14:30 之后」的，整页就 reset 成「暂无信号」——为了
+// 不把昨天的票冒充成今天的，这没错，但顺手把「昨天买了什么、现在该拿还是该
+// 走」也一起藏了。页面在盘中唯一有用的信息就是这条，藏起来等于让人靠记忆。
+function renderYesterday(d){
+  const box=document.getElementById('tp-yesterday');
+  const picks=Array.isArray(d.picks)?d.picks:[];
+  if(!picks.length){ box.style.display='none'; return; }
+  box.textContent='';
+  box.style.display='';
+  const head=document.createElement('div');
+  head.style.fontWeight='600';
+  head.textContent='昨日（'+tpVal(d.date)+'）的信号，不是今天的买点';
+  box.appendChild(head);
+  const ul=document.createElement('div');
+  ul.style.marginTop='4px';
+  picks.forEach(function(p){
+    const line=document.createElement('div');
+    const hold=Number(p.hold_days)||0;
+    line.textContent=tpVal(p.code)+' '+tpVal(p.name)+'　信号价 '+tpNum(p.signal_price)
+      +'　止损 '+tpNum(p.stop_loss)
+      +(hold?'　持有 '+hold+' 个交易日':'　持有期未记录');
+    ul.appendChild(line);
+  });
+  box.appendChild(ul);
+  const tail=document.createElement('div');
+  tail.style.marginTop='4px';
+  tail.style.color='#c9a86a';
+  tail.textContent='已经买了：按上面的持有期与止损处理，收盘跌破止损就走；没买：不要在今天补——'
+    +'尾盘选股的买点是当天 14:50~15:00，错过就是错过。';
+  box.appendChild(tail);
+}
 function renderTodo(d){
   const box=document.getElementById('tp-todo');
   const picks=Array.isArray(d.picks)?d.picks:[];
@@ -828,6 +862,7 @@ function tpReset(msg){
   document.getElementById('tp-pattern').style.display='none';
   document.getElementById('tp-heat').style.display='none';
   document.getElementById('tp-todo').style.display='none';
+  document.getElementById('tp-yesterday').style.display='none';
   document.getElementById('tp-history').style.display='none';
 }
 // A bare fetch() has no timeout: a blocked or black-holed host never rejects,
@@ -890,6 +925,12 @@ async function loadTailpick(){
       why='今日信号未发布（最近一次 '+stamp+'）。原因通常是数据源降级或行情未更新，闸门主动拒绝发布——宁可没信号，也不发次品。详见下方说明';
     }
     tpReset(why+(await healthNote()));
+    // reset 之后再把「昨天那份」补回来：面板仍然是空的（今天确实还没发），
+    // 但昨天的持仓处理看得见。
+    if(!isToday){
+      renderYesterday(d);
+      document.getElementById('tp-updated').textContent=stamp+'（昨日）';
+    }
     return;
   }
   st.textContent='已加载';

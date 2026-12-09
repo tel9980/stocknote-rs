@@ -194,6 +194,12 @@ check('disproven pattern shows its verdict instead of picks', /d\.pattern_publis
 
 // 漏斗：少票要能解释，不然「今天怎么只有 2 只」只能靠猜。
 check('page explains the funnel instead of just showing fewer picks', /function renderFunnel\(/.test(html) && /id="tp-funnel"/.test(html));
+check('page keeps yesterday\'s signals visible', (() => {
+  return html.includes('id="tp-yesterday"')
+    && html.includes('function renderYesterday(')
+    && /if\(!isToday\)\{[\s\S]{0,120}renderYesterday\(d\)/.test(html);
+})(), 'stale file must not erase what to do with yesterday\'s buys');
+
 check('funnel names each filter layer', /板块\/ST\/退市/.test(html) && /超总仓位/.test(html) && /超行业上限/.test(html));
 console.log(failed ? `\n❌ page smoke FAILED (${failed})` : '\n✅ page smoke PASSED');
   process.exit(failed ? 1 : 0);
