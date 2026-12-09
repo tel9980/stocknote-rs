@@ -33,7 +33,9 @@ cargo_run() {
   if [ -x "$BIN" ] && [ -z "$(find "$ROOT/crates" "$ROOT/apps" -newer "$BIN" -name '*.rs' -print -quit 2>/dev/null)" ]; then
     "$BIN" "$@"
   else
-    cargo run -q -p stocknote-cli -- "$@"
+    # 回退也必须 release：debug 下 400 只票的分析要跑好几分钟，而 14:30 到
+    # 14:55 复核之间只有 25 分钟。
+    cargo run --release -q -p stocknote-cli -- "$@"
   fi
 }
 
