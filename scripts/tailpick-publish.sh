@@ -19,6 +19,16 @@ if [ -z "$GH_TOKEN" ]; then
 fi
 export GH_TOKEN
 
+# 让本进程里所有 git clone/push 自动带上 token。之前的版本只 export 了 GH_TOKEN,
+# 却没有任何 credential helper 去消费它 —— 能推成功纯粹是靠本机缓存的凭证还没
+# 过期；缓存一清就成了 "could not read Username for 'https://github.com'"(12-10
+# 就是这么挂的)。GIT_CONFIG_* 是进程级注入,不写全局配置、不留凭据文件。
+if [ -n "$GH_TOKEN" ]; then
+  export GIT_CONFIG_COUNT=1
+  export GIT_CONFIG_KEY_0=credential.helper
+  export GIT_CONFIG_VALUE_0="!f() { echo username=x-access-token; echo password=$GH_TOKEN; }; f"
+fi
+
 DATA=/tmp/signal-data-tailpick
 DB="${TAILPICK_DB:-$ROOT/data/tailpick.db}"
 LOCK=/tmp/tailpick-publish.lock
